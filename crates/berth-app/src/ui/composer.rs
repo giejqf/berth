@@ -411,88 +411,74 @@ impl Render for Composer {
             .cloned();
         let status: gpui::AnyElement = match wf.state {
             // Before the first round: the slot is being made, then the agent starts.
-            WorkflowState::Starting => div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(spinner("composer-spin", 10, t.text2))
-                .child(shrink(if creating {
+            WorkflowState::Starting => status_line(
+                spinner("composer-spin", 10, t.text2),
+                if creating {
                     "Creating the slot. The agent starts once it is ready."
                 } else {
                     "Starting the agent…"
-                }))
-                .into_any_element(),
+                },
+            )
+            .into_any_element(),
             WorkflowState::Running
                 if state
                     .activity
                     .get(&wf.id)
                     .is_some_and(berth_core::activity::RoundActivity::compacting) =>
             {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(spinner("composer-spin", 10, t.accent))
-                    .child(shrink("Claude Code is compacting the conversation. What you send goes to the agent once it's done."))
-                    .into_any_element()
+                status_line(
+                    spinner("composer-spin", 10, t.accent),
+                    "Claude Code is compacting the conversation. What you send goes to the agent once it's done.",
+                )
+                .into_any_element()
             }
-            WorkflowState::Running => div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(spinner("composer-spin", 10, t.accent))
-                .child(shrink(keyed(
+            WorkflowState::Running => status_line(
+                spinner("composer-spin", 10, t.accent),
+                keyed(
                     &[
                         "The agent is working. What you send goes to it at its next step; ",
                         "⌘.",
                         " interrupts it.",
                     ],
                     t.text2,
-                )))
-                .into_any_element(),
-            WorkflowState::AwaitingAnswer if reviewing => div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(dot(8., t.attention))
-                .child(shrink(keyed(
+                ),
+            )
+            .into_any_element(),
+            WorkflowState::AwaitingAnswer if reviewing => status_line(
+                dot(8., t.attention),
+                keyed(
                     &[
                         "Waiting for your decisions on the findings. Press ",
                         "A",
                         " to go to them; the composer unlocks when the round resumes.",
                     ],
                     t.text2,
-                )))
-                .into_any_element(),
-            WorkflowState::AwaitingAnswer => div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(dot(8., t.attention))
-                .child(shrink(keyed(
+                ),
+            )
+            .into_any_element(),
+            WorkflowState::AwaitingAnswer => status_line(
+                dot(8., t.attention),
+                keyed(
                     &[
                         "Waiting for your answer above. Press ",
                         "A",
                         " to jump to the card; the composer unlocks when the round resumes.",
                     ],
                     t.text2,
-                )))
-                .into_any_element(),
-            WorkflowState::Closed if !self.drag_hover => div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(icon("check", 14., t.done))
-                .child(shrink("This workflow is closed. Write to go on with it here: the agent picks up the conversation."))
-                .into_any_element(),
-            _ if self.drag_hover => div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .text_color(t.accent)
-                .child(icon("paperclip", 14., t.accent))
-                .child(shrink("Drop to attach to your next message"))
-                .into_any_element(),
+                ),
+            )
+            .into_any_element(),
+            WorkflowState::Closed if !self.drag_hover => status_line(
+                icon("check", 14., t.done),
+                "This workflow is closed. Write to go on with it here: the agent picks up the conversation.",
+            )
+            .into_any_element(),
+            _ if self.drag_hover => status_line(
+                icon("paperclip", 14., t.accent),
+                "Drop to attach to your next message",
+            )
+            .text_color(t.accent)
+            .into_any_element(),
             _ if suggestion.is_some() => div()
                 .flex()
                 .items_center()
@@ -566,10 +552,13 @@ impl Render for Composer {
                 let state = self.state.clone();
                 let ids: Vec<String> = pending.iter().map(|c| c.id.clone()).collect();
                 let wf_id = wf.id.clone();
-                div()
+                // A chip as wide as what it says: in a row, not stretched
+                // across the footer as a block would be.
+                let chip = div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
+                    .min_w_0()
                     .max_w_full()
                     .h(px(22.))
                     .px(px(8.))
@@ -609,8 +598,8 @@ impl Render for Composer {
                                     });
                                 }
                             }),
-                    )
-                    .into_any_element()
+                    );
+                div().flex().child(chip).into_any_element()
             }
             _ => div()
                 .child(keyed(
@@ -1182,4 +1171,22 @@ fn slot_creating(state: &super::RepoState) -> bool {
     state
         .selected()
         .is_some_and(|e| e.slot.state == SlotState::Creating)
+}
+
+/// A status line: its mark (a dot, a spinner, an icon) beside the first
+/// line of a text that may wrap, not between its lines.
+fn status_line(mark: impl IntoElement, text: impl IntoElement) -> gpui::Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_none()
+                .h(px(ty::META.1))
+                .flex()
+                .items_center()
+                .child(mark),
+        )
+        .child(shrink(text))
 }

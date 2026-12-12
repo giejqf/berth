@@ -577,7 +577,9 @@ impl Render for ReviewPane {
             .when_some(finding_count, |d, n| {
                 d.child(
                     title_tab("tab-findings", "Findings", Some(n), on_findings)
-                        .when(findings_waiting, |d| d.child(dot(6., t.attention)))
+                        .when(findings_waiting, |d| {
+                            d.child(dot(6., t.attention).self_center())
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.show_findings(None, cx);
                             let f = this.findings_focus(cx);
@@ -939,20 +941,15 @@ impl Render for ReviewPane {
         let left = if on_files {
             files::hints(&t, self.shown_opener(cx))
         } else if all_comments.is_empty() {
-            div().child(super::kit::keyed(
+            super::kit::key_hints(
                 &[
-                    "",
-                    "C",
-                    " comments on a line · ",
-                    "J K",
-                    " changes · ",
-                    "N P",
-                    " files · ",
-                    "V",
-                    " viewed",
+                    ("C", "comments on a line"),
+                    ("J K", "changes"),
+                    ("N P", "files"),
+                    ("V", "viewed"),
                 ],
                 t.text3,
-            ))
+            )
         } else {
             div()
                 .flex()

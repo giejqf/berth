@@ -534,24 +534,22 @@ fn centered(content: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
-/// The Files footer's key hints, one paragraph (it wraps in a narrow pane);
-/// Space opens the file shown as `opener` says.
+/// The Files footer's key hints (they wrap in a narrow pane, each key with
+/// its words); Space opens the file shown as `opener` says.
 pub(super) fn hints(t: &Tokens, opener: Opener) -> gpui::Div {
-    div().child(crate::ui::kit::keyed(
+    crate::ui::kit::key_hints(
         &[
-            "",
-            "← →",
-            " files · ",
-            "Z",
-            " fit or actual size · ",
-            "Space",
-            match opener {
-                Opener::DefaultApp => " play · ",
-                Opener::QuickLook => " Quick Look · ",
-            },
-            "⌘C",
-            " copy",
+            ("← →", "files"),
+            ("Z", "fit or actual size"),
+            (
+                "Space",
+                match opener {
+                    Opener::DefaultApp => "play",
+                    Opener::QuickLook => "Quick Look",
+                },
+            ),
+            ("⌘C", "copy"),
         ],
         t.text3,
-    ))
+    )
 }

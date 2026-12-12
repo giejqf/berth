@@ -71,6 +71,25 @@ pub fn keyed(parts: &[&str], color: Hsla) -> gpui::StyledText {
     gpui::StyledText::new(text).with_runs(runs)
 }
 
+/// A footer's key hints ("C comments on a line · J K changes"): each key
+/// with what it does stays on one line, and the hints wrap as a row of
+/// buttons does. (As one [`keyed`] sentence, a narrow pane would break
+/// between a key and its words.)
+pub fn key_hints(hints: &[(&str, &str)], color: Hsla) -> Div {
+    let mut row = div().flex().flex_wrap().text_color(color);
+    for (i, (key, does)) in hints.iter().enumerate() {
+        let sep = if i + 1 < hints.len() { " · " } else { "" };
+        let words = format!(" {does}{sep}");
+        row = row.child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .child(keyed(&["", key, &words], color)),
+        );
+    }
+    row
+}
+
 /// Text that shares a row: it shrinks to what the row leaves it and wraps
 /// there. (A text item without `min_w_0` keeps its one-line width.)
 pub fn shrink(text: impl IntoElement) -> Div {

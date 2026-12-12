@@ -478,7 +478,7 @@ fn prompt(t: &Tokens, node: &Node, p: &Prompt, ctx: &RowCtx, line: bool) -> Div 
     let flow = ctx.flow.clone();
     // Sent while the agent worked: it joined that round (ADR 0018).
     let joined = ctx.view.sent_while_working(node);
-    let mut header = div()
+    let header = div()
         .flex()
         .items_baseline()
         .gap(px(8.))
@@ -516,10 +516,18 @@ fn prompt(t: &Tokens, node: &Node, p: &Prompt, ctx: &RowCtx, line: bool) -> Div 
             l.style().visibility = Some(gpui::Visibility::Hidden);
             l
         });
+    // At the right edge: the comment count or Show more, and before it
+    // Rewind, which keeps its room while hidden: nothing moves on hover,
+    // and what shows stays flush with the card's edge.
+    let mut end = div()
+        .ml_auto()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .children(rewind);
     if n_comments > 0 {
-        header = header.child(
+        end = end.child(
             div()
-                .ml_auto()
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -529,26 +537,22 @@ fn prompt(t: &Tokens, node: &Node, p: &Prompt, ctx: &RowCtx, line: bool) -> Div 
                 .child(plural(n_comments, "review comment", "review comments")),
         );
     } else if long {
-        header = header.child(div().ml_auto().child(link(
+        end = end.child(link(
             SharedString::from(key.clone()),
             if open { "Show less" } else { "Show more" },
             t,
             move |_, _, cx| {
                 let _ = flow.update(cx, |f, cx| f.toggle(key.clone(), true, cx));
             },
-        )));
+        ));
     }
+    let header = header.child(end);
     let text: AnyElement = if p.text.trim().is_empty() {
         div().into_any_element()
     } else if clamp {
         clamped(t, &ctx.measure, &p.text, t.text2, 2, ctx.width - CARD)
     } else {
         rich(t, &p.text, t.text).into_any_element()
-    };
-    let header = match rewind {
-        Some(link) if n_comments > 0 || long => header.child(link),
-        Some(link) => header.child(link.ml_auto()),
-        None => header,
     };
     let mut card = div()
         .group(PROMPT_GROUP)

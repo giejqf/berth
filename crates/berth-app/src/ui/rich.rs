@@ -550,6 +550,9 @@ fn bolded(inl: Vec<Inline>) -> Vec<Inline> {
         .collect()
 }
 
+/// The widest a table grows.
+const TABLE_MAX_W: f32 = 640.;
+
 /// A table. Columns of quantities (counts, percentages) are narrow and
 /// right-aligned; the others share the room. The header row is quieter.
 fn table(t: &Tokens, rows: &[Vec<String>], color: Hsla) -> Div {
@@ -564,7 +567,14 @@ fn table(t: &Tokens, rows: &[Vec<String>], color: Hsla) -> Div {
                     .all(|r| r.get(c).is_none_or(|cell| numeric(cell)))
         })
         .collect();
-    let mut grid = div().flex().flex_col().gap(px(2.)).min_w_0();
+    // No wider than it reads: in a wide flow, quantities stay beside their
+    // labels instead of across the window from them.
+    let mut grid = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .min_w_0()
+        .max_w(px(TABLE_MAX_W));
     for (n, row) in rows.iter().enumerate() {
         let mut line = div()
             .flex()

@@ -881,7 +881,8 @@ settles nothing (ADR 0013).
   flow and the pane is laid out to hold at those widths: GPUI wraps text only at a
   definite width, so text sharing a row gets `min_w_0` (`kit::shrink`) or an ellipsis,
   what must keep its size `flex_none`, rows of buttons wrap, and a sentence with keys
-  in it is one text (`kit::keyed`), not a row of pieces.
+  in it is one text (`kit::keyed`), not a row of pieces; a footer's key hints wrap
+  between hints, each key with its words (`kit::key_hints`).
 - The rail groups slots by what they need: **Needs you** (a question, an idle workflow
   awaiting its next prompt, a message held for the user, a failed slot), **Working**, **Ready to review** (idle after
   a summary), **TODO**, **Done**, **Archived**; by number within a group. The user may set a
