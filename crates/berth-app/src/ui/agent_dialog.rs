@@ -23,7 +23,7 @@ use crate::theme::{Tokens, ty};
 /// ids, never aliases: "opus" moves to a new model with each release.
 fn fallback_models() -> Vec<ModelChoice> {
     [
-        "claude-fable-5-1",
+        "claude-fable-5-2",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-haiku-5-5",
@@ -556,7 +556,7 @@ mod tests {
             .iter()
             .map(|m| model_name(&m.value, &[]))
             .collect();
-        assert_eq!(names, ["Fable 5.1", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5"]);
+        assert_eq!(names, ["Fable 5.2", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5"]);
         assert!(
             fallback_models()
                 .iter()
