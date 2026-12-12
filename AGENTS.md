@@ -1268,6 +1268,14 @@ settles nothing (ADR 0013).
   measures again only rows whose note line came or went), New workflow's origins, the
   Changes file list and Rewind (`uniform_list`: one row height, the gap the row's own
   padding). Lists bounded by the app (⌘K, slash commands, the rail) stay plain.
+  The rail, the flow and the review pane are cached views (`repo_window::pane`):
+  GPUI draws the whole window on every frame, so uncached a scroll, a keystroke or any
+  spinner renders every pane again (a scroll over a 20k-line diff took ~8 ms a frame,
+  cached ~2). A cached pane renders again only when notified (or its bounds, clip or
+  text style change), so it must be notified of everything it reads: each observes
+  `RepoState`, globals change through `refresh_windows`, and none sits under a fading
+  parent (a reused frame keeps its opacity; the rail crossfades uncached). Their
+  relative times ("44s ago") move on with a 10 s tick.
 - Feature `devtools` (dev only): `BERTH_DEV_SCRIPT` drives the live UI and
   `BERTH_DEV_SHOTS` receives window screenshots (see `src/devtools.rs`).
   `BERTH_DEV_SEED=question|working|review|comments|done|artifact|findings|usage-api|commands|links|links-crowded|empty|welcome` seeds the

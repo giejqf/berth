@@ -177,6 +177,21 @@ impl RepoWindow {
             }
         })
         .detach();
+        // The rail and the flow are cached (`pane`) and draw only when told
+        // to: their "44s ago"s move on every few seconds all the same.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CLOCK_TICK).await;
+                let alive = this.update(cx, |this, cx| {
+                    this.rail.update(cx, |_, cx| cx.notify());
+                    this.flow.update(cx, |_, cx| cx.notify());
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         // Closing one of the repo's windows hands its slots to another.
         let window_id = state.read(cx).window_id.clone();
         window.on_window_should_close(cx, move |_, cx| {
@@ -699,6 +714,8 @@ impl RepoWindow {
         }
         self.state.update(cx, |s, _| s.review_open = open);
         self.review.update(cx, |r, cx| r.set_visible(open, cx));
+        // The flow is cached: its summary cards say whether they are in review.
+        self.flow.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -979,6 +996,20 @@ impl RepoWindow {
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx)),
             )
     }
+}
+
+/// How often relative times ("44s ago") in the cached panes move on.
+const CLOCK_TICK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A pane's view as a cached element filling its box: GPUI draws the whole
+/// window on every frame, so without it a scroll in the flow, a keystroke in
+/// the composer or a spinner anywhere renders every pane again (the review
+/// pane's diff rows included). Cached, a pane renders again only when it is
+/// notified, or its bounds, clip or text style change. Not under a fading
+/// parent: a reused frame keeps the opacity it was drawn with.
+fn pane<V: Render>(view: &Entity<V>) -> impl IntoElement {
+    view.clone()
+        .cached(gpui::StyleRefinement::default().size_full())
 }
 
 /// `/Users/me/x` → `~/x`.
@@ -1395,7 +1426,7 @@ impl Render for RepoWindow {
                             .w(px(RAIL_W))
                             .h_full()
                             .flex_none()
-                            .child(self.rail.clone())
+                            .child(pane(&self.rail))
                             .into_any_element()
                     })
                     .when(!review_max, |d| {
@@ -1422,9 +1453,7 @@ impl Render for RepoWindow {
                                                         .unwrap_or(false)
                                                 }
                                             }))
-                                            .child(
-                                                div().flex_1().min_h_0().child(self.flow.clone()),
-                                            )
+                                            .child(div().flex_1().min_h_0().child(pane(&self.flow)))
                                             .when(has_workflow, |d| d.child(self.composer.clone()))
                                             .children(swipe_hint),
                                     )
@@ -1506,7 +1535,7 @@ impl Render for RepoWindow {
                                 .h_full()
                                 .overflow_hidden()
                                 .child(if fill {
-                                    div().size_full().child(self.review.clone())
+                                    div().size_full().child(pane(&self.review))
                                 } else {
                                     div()
                                         .absolute()
@@ -1514,7 +1543,7 @@ impl Render for RepoWindow {
                                         .right_0()
                                         .bottom_0()
                                         .w(px(review_w))
-                                        .child(self.review.clone())
+                                        .child(pane(&self.review))
                                 })
                                 // Its left edge resizes it.
                                 .when(!sliding && !review_max, |d| {
