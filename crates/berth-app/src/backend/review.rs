@@ -46,6 +46,22 @@ fn is_object_id(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A diff that can't be made yet: the slot has no checkout, or no snapshot
+/// to start from. Something to wait for, not a failure.
+#[derive(Debug)]
+pub struct NotYet(pub &'static str);
+
+impl std::fmt::Display for NotYet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for NotYet {}
+
+/// What the review pane says until the agent's work has a starting point.
+const NO_START: &str = "Nothing to review yet. Changes show here once the agent starts working.";
+
 /// The largest file whose hidden lines a diff shows.
 const BLOB_MAX: usize = 2 << 20;
 
@@ -70,7 +86,7 @@ impl Shared {
             (view, slot)
         };
         if slot.checkout_path.is_none() {
-            return Err(anyhow!("the slot has no checkout yet"));
+            return Err(NotYet("Nothing to review yet. The slot is still being made.").into());
         }
         let script = self.slot_script(&slot)?;
         // Sections that exist and have work in them (a closed workflow's trailing
@@ -107,7 +123,7 @@ impl Shared {
                 section = Some(n);
                 let start = view
                     .snapshot(n, SnapshotKind::Start)
-                    .ok_or_else(|| anyhow!("section {n} has no start snapshot yet"))?;
+                    .ok_or(NotYet(NO_START))?;
                 (
                     start.tree_sha.clone(),
                     view.snapshot(n, SnapshotKind::Summary)
@@ -117,7 +133,7 @@ impl Shared {
             DiffPreset::Workflow => {
                 let start = view
                     .snapshot(1, SnapshotKind::Start)
-                    .ok_or_else(|| anyhow!("the workflow has no start snapshot yet"))?;
+                    .ok_or(NotYet(NO_START))?;
                 (start.tree_sha.clone(), None)
             }
             DiffPreset::Branch => {

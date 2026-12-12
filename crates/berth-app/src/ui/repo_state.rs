@@ -58,6 +58,15 @@ pub enum RepoEvent {
     },
 }
 
+/// Why a workflow's diff isn't shown.
+#[derive(Clone)]
+pub struct DiffError {
+    pub message: String,
+    /// Nothing to diff yet (no checkout or start snapshot): said quietly,
+    /// and asked again once the workflow has a snapshot.
+    pub pending: bool,
+}
+
 pub struct RepoState {
     pub backend: BackendHandle,
     pub snapshot: RepoSnapshot,
@@ -74,7 +83,7 @@ pub struct RepoState {
     pub activity: HashMap<String, RoundActivity>,
     pub diffs: HashMap<String, Arc<DiffResult>>,
     pub diff_loading: HashMap<String, DiffRequest>,
-    pub diff_errors: HashMap<String, String>,
+    pub diff_errors: HashMap<String, DiffError>,
     /// The latest diff request's ticket per workflow, and the next ticket.
     diff_wanted: HashMap<String, u64>,
     diff_tickets: u64,
@@ -727,6 +736,14 @@ impl RepoState {
         if view.workflow.state != berth_core::WorkflowState::Idle {
             self.suggestions.remove(&id);
         }
+        // A diff that waited for a starting point is asked for again once
+        // the workflow has a new snapshot.
+        let snapshots = |v: &WorkflowView| v.snapshots.len();
+        if self.views.get(&id).map(|v| snapshots(v)) != Some(snapshots(&view))
+            && self.diff_errors.get(&id).is_some_and(|e| e.pending)
+        {
+            self.diff_errors.remove(&id);
+        }
         self.views.insert(id, view);
         cx.notify();
     }
@@ -846,9 +863,14 @@ impl RepoState {
                 self.diffs.insert(wf, diff);
                 cx.notify();
             }
-            UiEvent::DiffFailed { request, message } if self.wants_diff(&request) => {
+            UiEvent::DiffFailed {
+                request,
+                message,
+                pending,
+            } if self.wants_diff(&request) => {
                 self.diff_loading.remove(&request.workflow_id);
-                self.diff_errors.insert(request.workflow_id, message);
+                self.diff_errors
+                    .insert(request.workflow_id, DiffError { message, pending });
                 cx.notify();
             }
             UiEvent::ReviewComments {

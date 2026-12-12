@@ -882,6 +882,9 @@ impl Render for ReviewPane {
                         )
                     }),
             );
+        // Settled on nothing to act on (nothing to review yet, or no changes),
+        // without comments: the footer's keys and Post have nothing to do.
+        let quiet = files.is_empty() && all_comments.is_empty() && (error.is_some() || !loading);
         // ---- body ----
         let body = if let Some(files) = files_body {
             files
@@ -899,8 +902,8 @@ impl Render for ReviewPane {
                 .justify_center()
                 .p(px(24.))
                 .ty(ty::META)
-                .text_color(t.danger)
-                .child(e)
+                .text_color(if e.pending { t.text3 } else { t.danger })
+                .child(super::kit::shrink(e.message).text_center())
                 .into_any_element()
         } else if shown.is_none() || (loading && files.is_empty()) {
             div()
@@ -1038,6 +1041,6 @@ impl Render for ReviewPane {
             })
             .child(body)
             // The Findings tab has its own footer (Send).
-            .when(!on_findings, |d| d.child(footer))
+            .when(!on_findings && (on_files || !quiet), |d| d.child(footer))
     }
 }

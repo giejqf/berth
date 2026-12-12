@@ -729,6 +729,8 @@ pub enum UiEvent {
     DiffFailed {
         request: DiffRequest,
         message: String,
+        /// Not a failure: nothing to diff yet (`review::NotYet`).
+        pending: bool,
     },
     ReviewComments {
         workflow_id: String,

@@ -464,6 +464,7 @@ impl Shared {
                     Ok(diff) => self.emit(UiEvent::Diff(Arc::new(diff))),
                     Err(e) => self.emit(UiEvent::DiffFailed {
                         request,
+                        pending: e.downcast_ref::<review::NotYet>().is_some(),
                         message: format!("{e:#}"),
                     }),
                 }
