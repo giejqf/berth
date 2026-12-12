@@ -413,7 +413,8 @@ impl ReviewPane {
                     ),
             )
             .when_some(current.description.clone(), |d, text| {
-                d.child(clamped(t, &text, t.text2, 3, super::text_width(cx)))
+                let m = crate::ui::rich::Measure::new(window);
+                d.child(clamped(t, &m, &text, t.text2, 3, super::text_width(cx)))
             })
             .child(
                 div()

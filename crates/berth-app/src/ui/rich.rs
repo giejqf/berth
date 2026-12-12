@@ -7,12 +7,13 @@
 
 use std::cell::Cell;
 use std::hash::{Hash as _, Hasher as _};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, ClipboardItem, Div, ElementId, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledText, TextRun, div, font, prelude::FluentBuilder as _, px,
+    StyledText, TextRun, Window, div, font, prelude::FluentBuilder as _, px,
 };
 
 use super::kit::{TypeExt as _, code, code_plain, dot, icon};
@@ -300,22 +301,21 @@ fn flat(inl: &[Inline]) -> String {
         .collect()
 }
 
-/// One paragraph as a single run of text you can select and copy: bold in
-/// the semibold weight, code in mono on the raised background, the rest in
-/// `weight`.
-pub fn selectable(
-    t: &Tokens,
+/// A paragraph's text and its runs: bold in the semibold weight, code in
+/// mono (on `code_bg`), the rest in `weight`.
+fn paragraph(
     inl: &[Inline],
     color: Hsla,
     weight: FontWeight,
-) -> super::select::Selectable {
+    code_bg: Option<Hsla>,
+) -> (String, Vec<TextRun>) {
     let mut text = String::new();
     let mut runs = Vec::new();
     for span in inl {
         let (s, family, weight, background) = match span {
             Inline::Text(s) => (s, SANS, weight, None),
             Inline::Bold(s) => (s, SANS, FontWeight::SEMIBOLD, None),
-            Inline::Code(s) => (s, MONO, FontWeight::NORMAL, Some(t.raised)),
+            Inline::Code(s) => (s, MONO, FontWeight::NORMAL, code_bg),
         };
         if s.is_empty() {
             continue;
@@ -332,7 +332,71 @@ pub fn selectable(
             strikethrough: None,
         });
     }
+    (text, runs)
+}
+
+/// One paragraph as a single run of text you can select and copy: bold in
+/// the semibold weight, code in mono on the raised background, the rest in
+/// `weight`.
+pub fn selectable(
+    t: &Tokens,
+    inl: &[Inline],
+    color: Hsla,
+    weight: FontWeight,
+) -> super::select::Selectable {
+    let (text, runs) = paragraph(inl, color, weight, Some(t.raised));
     super::select::styled(text, runs, t)
+}
+
+/// Counts the lines a paragraph wraps to as the window lays it out: the
+/// same runs through the same shaping and line breaking (`shape_text`, whose
+/// layouts the window caches from frame to frame). So text that fits its
+/// lines is never clamped, and "Show more" always has more to show.
+#[derive(Clone)]
+pub struct Measure {
+    text: Arc<gpui::WindowTextSystem>,
+    /// The font size the text is set in.
+    size: f32,
+}
+
+impl Measure {
+    /// For text in the window's 13px body size.
+    pub fn new(window: &Window) -> Self {
+        Self {
+            text: window.text_system().clone(),
+            size: ty::BODY.0,
+        }
+    }
+
+    /// For text set at `size` px.
+    #[must_use]
+    pub fn at(mut self, size: f32) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// The lines `inl` takes at `width` px.
+    fn lines(&self, inl: &[Inline], width: f32) -> usize {
+        let (text, runs) = paragraph(inl, gpui::black(), FontWeight::NORMAL, None);
+        if text.is_empty() {
+            return 1;
+        }
+        match self.text.shape_text(
+            SharedString::from(text),
+            px(self.size),
+            &runs,
+            Some(px(width)),
+            None,
+        ) {
+            Ok(lines) => lines
+                .iter()
+                .map(|l| l.wrap_boundaries().len() + 1)
+                .sum::<usize>()
+                .max(1),
+            // Never clamp what could not be measured.
+            Err(_) => 1,
+        }
+    }
 }
 
 /// Full rendering: paragraphs, headings, lists and tables, every one of them
@@ -615,11 +679,18 @@ fn para_with(t: &Tokens, inl: &[Inline], chips: bool) -> Div {
     row
 }
 
-/// [`rich`] as far as `lines` lines at `width` px go (the estimate
-/// [`overflows`] makes): whole paragraphs, list items and table rows as they
-/// fit, then the one that runs past them cut short with an ellipsis. The
-/// text keeps its form; "Show more" reveals the rest.
-pub fn clamped(t: &Tokens, text: &str, color: Hsla, lines: usize, width: f32) -> AnyElement {
+/// [`rich`] as far as `lines` lines at `width` px go (as [`overflows`]
+/// counts them): whole paragraphs, list items and table rows as they fit,
+/// then the one that runs past them cut short with an ellipsis. The text
+/// keeps its form; "Show more" reveals the rest.
+pub fn clamped(
+    t: &Tokens,
+    m: &Measure,
+    text: &str,
+    color: Hsla,
+    lines: usize,
+    width: f32,
+) -> AnyElement {
     let mut left = lines;
     let mut col = div()
         .flex()
@@ -638,15 +709,13 @@ pub fn clamped(t: &Tokens, text: &str, color: Hsla, lines: usize, width: f32) ->
         col = col.child(match b {
             // Its header a line, then as many lines as are left.
             Block::Code { lang, text } => {
-                let room = left.saturating_sub(1).max(1);
                 let lines: Vec<&str> = text.lines().collect();
-                let shown = lines.len().min(room);
-                left = left.saturating_sub(shown + 1);
+                let shown = code_lines(lines.len(), &mut left);
                 more |= shown < lines.len();
                 code_block(t, lang.as_deref(), &lines[..shown].join("\n"), &text, n)
             }
-            Block::Para(i) => piece(t, &i, color, (&mut left, &mut cut), width),
-            Block::Heading(i) => piece(t, &bolded(i), color, (&mut left, &mut cut), width),
+            Block::Para(i) => piece(t, m, &i, color, (&mut left, &mut cut), width),
+            Block::Heading(i) => piece(t, m, &bolded(i), color, (&mut left, &mut cut), width),
             Block::Table(rows) => {
                 // A row a line.
                 let n = rows.len().min(left);
@@ -662,7 +731,7 @@ pub fn clamped(t: &Tokens, text: &str, color: Hsla, lines: usize, width: f32) ->
                         more = k < n;
                         break;
                     }
-                    let text = piece(t, &item, color, (&mut left, &mut cut), width - BULLET_W);
+                    let text = piece(t, m, &item, color, (&mut left, &mut cut), width - BULLET_W);
                     list = list.child(list_item(color, text));
                 }
                 list
@@ -675,16 +744,26 @@ pub fn clamped(t: &Tokens, text: &str, color: Hsla, lines: usize, width: f32) ->
     .into_any_element()
 }
 
+/// The lines of a code block of `n` lines that `left` lines leave room
+/// for (its header takes one, and at least one line shows); `left` loses
+/// them.
+fn code_lines(n: usize, left: &mut usize) -> usize {
+    let shown = n.min(left.saturating_sub(1).max(1));
+    *left = left.saturating_sub(shown + 1);
+    shown
+}
+
 /// One paragraph within the `left` lines still to fill: whole (and
 /// selectable) when it fits, else cut to them with an ellipsis (`cut`).
 fn piece(
     t: &Tokens,
+    m: &Measure,
     inl: &[Inline],
     color: Hsla,
     (left, cut): (&mut usize, &mut bool),
     width: f32,
 ) -> Div {
-    let need = flat(inl).chars().count().div_ceil(per_line(width)).max(1);
+    let need = m.lines(inl, width);
     if need <= *left {
         *left -= need;
         return div()
@@ -694,26 +773,7 @@ fn piece(
     *cut = true;
     let shown = std::mem::take(left);
     // Code keeps its mono face and raised background, not the chip padding.
-    let mut s = String::new();
-    let mut runs = Vec::new();
-    for span in inl {
-        let (piece, family, weight, background) = match span {
-            Inline::Text(x) => (x, SANS, FontWeight::NORMAL, None),
-            Inline::Bold(x) => (x, SANS, FontWeight::SEMIBOLD, None),
-            Inline::Code(x) => (x, MONO, FontWeight::NORMAL, Some(t.raised)),
-        };
-        s.push_str(piece);
-        let mut f = font(family);
-        f.weight = weight;
-        runs.push(TextRun {
-            len: piece.len(),
-            font: f,
-            color,
-            background_color: background,
-            underline: None,
-            strikethrough: None,
-        });
-    }
+    let (s, runs) = paragraph(inl, color, FontWeight::NORMAL, Some(t.raised));
     div()
         .min_w_0()
         .line_clamp(shown)
@@ -721,20 +781,40 @@ fn piece(
         .child(StyledText::new(SharedString::from(s)).with_runs(runs))
 }
 
-/// Characters a line holds at `width` px (13px Plex averages ~6.6px each).
-fn per_line(width: f32) -> usize {
-    (width / 6.6).max(20.) as usize
-}
-
-/// Rough check whether `text` overflows `lines` lines at `width` px.
+/// Whether `text` takes more than `lines` lines at `width` px: whether
+/// [`clamped`] would leave anything out.
 #[must_use]
-pub fn overflows(text: &str, width: f32, lines: usize) -> bool {
-    let per_line = per_line(width);
-    let mut used = 0usize;
-    for block in text.lines() {
-        used += block.chars().count().div_ceil(per_line).max(1);
+pub fn overflows(m: &Measure, text: &str, width: f32, lines: usize) -> bool {
+    // Takes `need` lines; true when they are not there.
+    fn take(need: usize, left: &mut usize) -> bool {
+        if need > *left {
+            return true;
+        }
+        *left -= need;
+        false
     }
-    used > lines
+    let mut left = lines;
+    for b in parse(text) {
+        if left == 0 {
+            return true;
+        }
+        let over = match b {
+            Block::Code { text, .. } => {
+                let n = text.lines().count();
+                code_lines(n, &mut left) < n
+            }
+            Block::Para(i) => take(m.lines(&i, width), &mut left),
+            Block::Heading(i) => take(m.lines(&bolded(i), width), &mut left),
+            Block::Table(rows) => take(rows.len(), &mut left),
+            Block::List(items) => items
+                .iter()
+                .any(|item| left == 0 || take(m.lines(item, width - BULLET_W), &mut left)),
+        };
+        if over {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

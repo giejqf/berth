@@ -1275,7 +1275,9 @@ settles nothing (ADR 0013).
   text style change), so it must be notified of everything it reads: each observes
   `RepoState`, globals change through `refresh_windows`, and none sits under a fading
   parent (a reused frame keeps its opacity; the rail crossfades uncached). Their
-  relative times ("44s ago") move on with a 10 s tick.
+  relative times ("44s ago") move on with a 10 s tick. Clamped text ("Show more")
+  counts its lines with the window's own shaping (`rich::Measure`), so only text
+  that overflows is clamped.
 - Feature `devtools` (dev only): `BERTH_DEV_SCRIPT` drives the live UI and
   `BERTH_DEV_SHOTS` receives window screenshots (see `src/devtools.rs`).
   `BERTH_DEV_SEED=question|working|review|comments|done|artifact|findings|usage-api|commands|links|links-crowded|empty|welcome` seeds the

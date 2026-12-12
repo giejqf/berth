@@ -728,6 +728,7 @@ impl Render for FlowView {
             cursor: self.cursor,
             flow_focused: self.focus.contains_focused(window, cx),
             width,
+            measure: super::rich::Measure::new(window),
             tasks: state
                 .tasks
                 .get(&view.workflow.id)

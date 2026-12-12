@@ -74,7 +74,10 @@ pub struct RowCtx {
     /// Row index with keyboard focus (J/K).
     pub cursor: Option<usize>,
     pub flow_focused: bool,
+    /// The rows' width inside the flow's side padding.
     pub width: f32,
+    /// Counts the lines a text wraps to, to clamp only what overflows.
+    pub measure: rich::Measure,
     /// The tasks the workflow's session runs, and those asked to stop
     /// (ADR 0022): a running subagent's row can stop it.
     pub tasks: Vec<berth_protocol::SessionTask>,
@@ -82,6 +85,14 @@ pub struct RowCtx {
 }
 
 // ---- gutter ----
+
+/// The text column's width within [`RowCtx::width`]: beside the gutter
+/// (28 + 10), in a card there (1px border and 14px padding each side), and
+/// in an open subagent lane (its 3px rail and 12px gap, the 22px indent of
+/// its contents and their own 22px).
+const PLAIN: f32 = 38.;
+const CARD: f32 = PLAIN + 30.;
+const LANE: f32 = PLAIN + 15. + 22. + 22.;
 
 /// The 24px glyph circle in the gutter.
 fn glyph(bg: Hsla, content: impl IntoElement) -> Div {
@@ -369,7 +380,9 @@ fn decision_body(
     icon_size: Option<f32>,
 ) -> Div {
     let key = format!("more-{}", node.id);
-    let long = overflows(&d.rationale, ctx.width - 60., 4);
+    // In a lane the text sits under the title's icon.
+    let width = ctx.width - if icon_size.is_some() { LANE } else { PLAIN };
+    let long = overflows(&ctx.measure, &d.rationale, width, 4);
     let open = ctx.more.contains(&key);
     let mut title = div().flex().items_start().gap(px(8.));
     if let Some(s) = icon_size {
@@ -402,7 +415,7 @@ fn decision_body(
         .child(title);
     if !d.rationale.trim().is_empty() {
         let body = if long && !open {
-            clamped(t, &d.rationale, t.text2, 4, ctx.width - 60.)
+            clamped(t, &ctx.measure, &d.rationale, t.text2, 4, width)
         } else {
             rich(t, &d.rationale, t.text2).into_any_element()
         };
@@ -458,7 +471,7 @@ fn prompt(t: &Tokens, node: &Node, p: &Prompt, ctx: &RowCtx, line: bool) -> Div 
         .is_some_and(|n| n.id == node.id);
     let live = latest && ctx.view.workflow.state == WorkflowState::Running;
     let key = format!("more-{}", node.id);
-    let long = !live && overflows(&p.text, ctx.width - 100., 2);
+    let long = !live && overflows(&ctx.measure, &p.text, ctx.width - CARD, 2);
     let open = ctx.more.contains(&key);
     let clamp = long && !open;
     let n_comments = p.review_comments.len();
@@ -528,7 +541,7 @@ fn prompt(t: &Tokens, node: &Node, p: &Prompt, ctx: &RowCtx, line: bool) -> Div 
     let text: AnyElement = if p.text.trim().is_empty() {
         div().into_any_element()
     } else if clamp {
-        clamped(t, &p.text, t.text2, 2, ctx.width - 100.)
+        clamped(t, &ctx.measure, &p.text, t.text2, 2, ctx.width - CARD)
     } else {
         rich(t, &p.text, t.text).into_any_element()
     };
@@ -839,7 +852,7 @@ fn compacting_row(
 /// unless it runs long.
 fn reply(t: &Tokens, node: &Node, r: &Reply, ctx: &RowCtx, line: bool) -> Div {
     let key = format!("more-{}", node.id);
-    let long = overflows(&r.message, ctx.width - 100., 14);
+    let long = overflows(&ctx.measure, &r.message, ctx.width - CARD, 14);
     let open = ctx.more.contains(&key);
     let flow = ctx.flow.clone();
     let mut header = div()
@@ -865,7 +878,7 @@ fn reply(t: &Tokens, node: &Node, r: &Reply, ctx: &RowCtx, line: bool) -> Div {
         ));
     }
     let text: AnyElement = if long && !open {
-        clamped(t, &r.message, t.text, 14, ctx.width - 100.)
+        clamped(t, &ctx.measure, &r.message, t.text, 14, ctx.width - CARD)
     } else {
         rich(t, &r.message, t.text).into_any_element()
     };
@@ -894,7 +907,7 @@ fn reply(t: &Tokens, node: &Node, r: &Reply, ctx: &RowCtx, line: bool) -> Div {
 /// it says, and what became of it. A held one waits here for the user.
 fn message(t: &Tokens, node: &Node, m: &SlotMessage, ctx: &RowCtx, line: bool) -> Div {
     let key = format!("more-{}", node.id);
-    let long = overflows(&m.text, ctx.width - 100., 14);
+    let long = overflows(&ctx.measure, &m.text, ctx.width - CARD, 14);
     let open = ctx.more.contains(&key);
     let flow = ctx.flow.clone();
     let sent = m.direction == MessageDirection::Sent;
@@ -962,7 +975,7 @@ fn message(t: &Tokens, node: &Node, m: &SlotMessage, ctx: &RowCtx, line: bool) -
         ));
     }
     let text: AnyElement = if long && !open {
-        clamped(t, &m.text, t.text, 14, ctx.width - 100.)
+        clamped(t, &ctx.measure, &m.text, t.text, 14, ctx.width - CARD)
     } else {
         rich(t, &m.text, t.text).into_any_element()
     };
@@ -1374,7 +1387,7 @@ fn lane_view(t: &Tokens, lane: &Lane, ctx: &RowCtx, window: &mut Window, cx: &mu
                 } else {
                     let key = format!("more-{}", node.id);
                     let more_open = ctx.more.contains(&key);
-                    let long = overflows(&c.result_text, ctx.width - 140., 2);
+                    let long = overflows(&ctx.measure, &c.result_text, ctx.width - LANE, 2);
                     let flow = ctx.flow.clone();
                     inner = inner.child(
                         div()
@@ -1397,7 +1410,14 @@ fn lane_view(t: &Tokens, lane: &Lane, ctx: &RowCtx, window: &mut Window, cx: &mu
                             )
                             .when(!c.result_text.trim().is_empty(), |d| {
                                 d.child(div().pl(px(22.)).child(if long && !more_open {
-                                    clamped(t, &c.result_text, t.text2, 2, ctx.width - 140.)
+                                    clamped(
+                                        t,
+                                        &ctx.measure,
+                                        &c.result_text,
+                                        t.text2,
+                                        2,
+                                        ctx.width - LANE,
+                                    )
                                 } else {
                                     rich(t, &c.result_text, t.text2).into_any_element()
                                 }))
@@ -1523,7 +1543,14 @@ fn question(t: &Tokens, node: &Node, q: &Question, ctx: &RowCtx, line: bool, _cx
                 details_link(t, node, ctx),
                 Some(clock(node.created_at)),
             ))
-            .child(clamped(t, &q.question, t.text2, 3, ctx.width - 60.))
+            .child(clamped(
+                t,
+                &ctx.measure,
+                &q.question,
+                t.text2,
+                3,
+                ctx.width - PLAIN,
+            ))
             .child(if q.answer.is_some() {
                 div()
                     .flex()
@@ -1619,7 +1646,9 @@ fn review(t: &Tokens, node: &Node, r: &Review, ctx: &RowCtx, line: bool) -> Div 
                             )))
                             .child(level_counts(t, &r.findings)),
                     )
-                    .children(summary.map(|s| clamped(t, s, t.text2, 3, ctx.width - 100.)))
+                    .children(
+                        summary.map(|s| clamped(t, &ctx.measure, s, t.text2, 3, ctx.width - CARD)),
+                    )
                     .child(
                         div().flex().items_center().gap(px(8.)).pt(px(4.)).child(
                             Btn::new(SharedString::from(format!("findings-{}", node.id)))
@@ -1679,7 +1708,7 @@ fn review(t: &Tokens, node: &Node, r: &Review, ctx: &RowCtx, line: bool) -> Div 
                 details_link(t, node, ctx),
                 Some(clock(node.created_at)),
             ))
-            .children(summary.map(|s| clamped(t, s, t.text2, 3, ctx.width - 60.)))
+            .children(summary.map(|s| clamped(t, &ctx.measure, s, t.text2, 3, ctx.width - PLAIN)))
             .child(level_counts(t, &r.findings))
             .child(
                 div()

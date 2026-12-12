@@ -171,10 +171,12 @@ struct Rows {
     full: HashSet<usize>,
     start: i64,
     view: WeakEntity<Transcript>,
+    /// Thinking is set in the reading size.
+    measure: rich::Measure,
 }
 
 impl Render for Transcript {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let t = Tokens::get(cx);
         let toolbar = self.toolbar(&t, cx);
         if self.entries.is_empty() {
@@ -195,6 +197,7 @@ impl Render for Transcript {
             full: self.full.clone(),
             start: self.entries.first().map_or(0, |e| e.at),
             view: cx.entity().downgrade(),
+            measure: rich::Measure::new(window).at(ty::READ.0),
         });
         let empty = self.shown.is_empty();
         div()
@@ -466,7 +469,7 @@ fn message(t: &Tokens, e: &TranscriptEntry, time: &str) -> Div {
 fn thinking(rows: &Rc<Rows>, ix: usize, e: &TranscriptEntry, time: &str) -> Div {
     let t = &rows.t;
     let open = rows.open.contains(&ix);
-    let long = rich::overflows(&e.body, 560., THINKING_LINES);
+    let long = rich::overflows(&rows.measure, &e.body, 560., THINKING_LINES);
     let view = rows.view.clone();
     let mut col = div()
         .flex()
@@ -484,7 +487,14 @@ fn thinking(rows: &Rc<Rows>, ix: usize, e: &TranscriptEntry, time: &str) -> Div 
             .ty(ty::READ)
             .italic()
             .text_color(t.text2)
-            .child(rich::clamped(t, &e.body, t.text2, THINKING_LINES, 560.))
+            .child(rich::clamped(
+                t,
+                &rows.measure,
+                &e.body,
+                t.text2,
+                THINKING_LINES,
+                560.,
+            ))
     });
     if long {
         col = col.child(link(
