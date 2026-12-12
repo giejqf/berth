@@ -151,7 +151,7 @@ impl Shared {
                     self.toast(
                         None,
                         ToastLevel::Info,
-                        format!("Installed the `{name}` slot type in {}", global.display()),
+                        format!("Installed the {name} slot type in {}", global.display()),
                     );
                 }
                 Err(e) => tracing::warn!(error = %e, "install bundled slot type"),

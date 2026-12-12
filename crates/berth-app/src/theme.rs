@@ -248,53 +248,63 @@ pub fn apply(window: &mut Window, cx: &mut App) {
         Appearance::System => Theme::sync_system_appearance(Some(window), cx),
     }
     let t = Tokens::get(cx);
-    let theme = Theme::global_mut(cx);
-    theme.font_family = SharedString::from(SANS);
-    theme.mono_font_family = SharedString::from(MONO);
-    theme.font_size = px(13.);
-    theme.mono_font_size = px(12.);
-    theme.radius = px(6.);
-    theme.radius_lg = px(10.);
-    let k = &mut theme.colors;
-    k.background = t.win;
-    k.foreground = t.text;
-    k.border = t.border;
-    k.input = t.border_strong;
-    k.ring = t.accent;
-    k.caret = t.text;
-    k.selection = t.accent_soft;
-    k.primary = t.accent;
-    k.primary_hover = t.accent_hover;
-    k.primary_active = t.accent_hover;
-    k.primary_foreground = t.on_accent;
-    k.secondary = t.raised;
-    k.secondary_hover = t.raised;
-    k.secondary_active = t.raised;
-    k.secondary_foreground = t.text;
-    k.muted = t.raised;
-    k.muted_foreground = t.text3;
-    k.accent = t.raised;
-    k.accent_foreground = t.text;
-    k.popover = t.win;
-    k.popover_foreground = t.text;
-    k.list = t.win;
-    k.list_hover = t.raised;
-    k.list_active = t.accent_soft;
-    k.list_active_border = t.accent;
-    k.danger = t.danger;
-    k.success = t.done;
-    k.warning = t.attention;
-    k.link = t.accent;
-    k.link_hover = t.text;
-    k.scrollbar = gpui::transparent_black();
-    k.scrollbar_thumb = t.border_strong;
-    k.scrollbar_thumb_hover = t.text3;
-    k.overlay = t.scrim;
-    k.title_bar = t.rail;
-    k.title_bar_border = t.border;
-    k.sidebar = t.rail;
-    k.sidebar_border = t.border;
-    k.window_border = t.border;
-    k.tab_bar = t.raised;
-    k.tab_active = t.win;
+    // Through `update`: gpui-component keeps its colors twice (`colors`, and
+    // the `tokens` its toasts, tooltips, keys and scrollbars paint from) and
+    // projects them onto gpui-base. Edited in place, `colors` alone changes
+    // and those keep the stock palette.
+    Theme::update(cx, |theme| {
+        theme.font_family = SharedString::from(SANS);
+        theme.mono_font_family = SharedString::from(MONO);
+        theme.font_size = px(13.);
+        theme.mono_font_size = px(12.);
+        theme.radius = px(6.);
+        theme.radius_lg = px(10.);
+        let k = &mut theme.colors;
+        k.background = t.win;
+        k.foreground = t.text;
+        k.border = t.border;
+        k.input = t.border_strong;
+        k.ring = t.accent;
+        k.caret = t.text;
+        k.selection = t.accent_soft;
+        k.primary = t.accent;
+        k.primary_hover = t.accent_hover;
+        k.primary_active = t.accent_hover;
+        k.primary_foreground = t.on_accent;
+        k.secondary = t.raised;
+        k.secondary_hover = t.raised;
+        k.secondary_active = t.raised;
+        k.secondary_foreground = t.text;
+        k.muted = t.raised;
+        k.muted_foreground = t.text3;
+        k.accent = t.raised;
+        k.accent_foreground = t.text;
+        k.popover = t.win;
+        k.popover_foreground = t.text;
+        k.list = t.win;
+        k.list_hover = t.raised;
+        k.list_active = t.accent_soft;
+        k.list_active_border = t.accent;
+        k.danger = t.danger;
+        k.success = t.done;
+        k.warning = t.attention;
+        k.info = t.accent;
+        k.link = t.accent;
+        k.link_hover = t.text;
+        k.scrollbar = gpui::transparent_black();
+        k.scrollbar_thumb = t.border_strong;
+        k.scrollbar_thumb_hover = t.text3;
+        k.overlay = t.scrim;
+        k.title_bar = t.rail;
+        k.title_bar_border = t.border;
+        k.sidebar = t.rail;
+        k.sidebar_border = t.border;
+        k.window_border = t.border;
+        k.tab_bar = t.raised;
+        k.tab_active = t.win;
+        // Toasts come in under the title bar and the headers of the flow and
+        // the review pane (45 + 89 + 12), so they never cover a header's
+        // controls (the state chip, Interrupt, Close).
+        theme.notification.margins.top = px(146.);
+    });
 }

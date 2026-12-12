@@ -354,9 +354,9 @@ fn route(event: UiEvent, cx: &mut App) {
                 && let Some(state) = repo(&repo_id, cx)
             {
                 let message = if gh.installed {
-                    "GitHub is not connected. Run `gh auth login` in a terminal, then reopen the repository."
+                    "GitHub is not connected. Run gh auth login in a terminal, then reopen the repository."
                 } else {
-                    "GitHub CLI not found. Install it (`brew install gh`) and run `gh auth login`."
+                    "GitHub CLI not found. Install it (brew install gh) and run gh auth login."
                 };
                 state.update(cx, |s, cx| {
                     s.toast(crate::backend::ToastLevel::Info, message.to_owned(), cx);
