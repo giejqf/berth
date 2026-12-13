@@ -374,9 +374,14 @@ impl Render for Composer {
             return closed_row(&t).into_any_element();
         }
         // The slot's model and effort; it can change any time, mid-round too.
-        let agent = state.selected().map(|entry| {
-            super::agent_dialog::agent_label(entry, state.model_setting.as_deref(), cx)
-        });
+        // No default model set is an empty setting: "Default model".
+        let default_model = state
+            .model_setting
+            .as_deref()
+            .filter(|m| !m.trim().is_empty());
+        let agent = state
+            .selected()
+            .map(|entry| super::agent_dialog::agent_label(entry, default_model, cx));
         let pending: Vec<_> = state
             .comments
             .get(&wf.id)
