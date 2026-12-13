@@ -642,10 +642,11 @@ impl Engine {
         // its files stand: every rewind and reopen since the last prompt
         // (one that ran a command doesn't count), in order.
         let nodes = store.nodes(workflow_id)?;
+        // (A round that ended on a reply counts: the agent read its prompt.)
         let commands: std::collections::HashSet<String> = store
             .rounds(workflow_id)?
             .into_iter()
-            .filter(|r| !r.is_work())
+            .filter(|r| r.terminal_kind == Some(berth_protocol::TerminalKind::Command))
             .map(|r| r.id)
             .collect();
         let since = nodes
