@@ -112,6 +112,11 @@ jobs:
           if grep -q "operating inside pi, a coding agent harness" "$sidecar/sidecar.mjs"; then
             echo "Pi is bundled into sidecar.mjs"; exit 1
           fi
+          # And Codex (ADR 0038): its binary is downloaded, never shipped.
+          test -f "$sidecar/codex.json"
+          if find "$mnt/Berth.app" -path "*vendor/*-apple-darwin/bin/codex" | grep -q .; then
+            echo "Codex's binary is in the app"; exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: dmg-${{ matrix.runner }}

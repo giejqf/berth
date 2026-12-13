@@ -288,6 +288,8 @@ mod tests {
                 custom_name: None,
                 model: None,
                 effort: None,
+                codex_model: None,
+                codex_effort: None,
                 state: SlotState::Running,
                 state_detail: None,
                 checkout_path: None,

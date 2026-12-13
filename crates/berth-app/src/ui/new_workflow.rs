@@ -5,7 +5,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use berth_protocol::{Origin, OriginKind};
+use berth_protocol::{Agent, Origin, OriginKind};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
@@ -48,6 +48,9 @@ pub struct NewWorkflowForm {
     /// `Some` to reuse a slot (`Some(None)`: none picked yet) instead of
     /// creating one.
     reuse: Option<Option<String>>,
+    /// The agent picked: Codex, or Claude Code (which the model provider
+    /// may make Pi); Settings' default to start with (ADR 0038).
+    agent: Agent,
     /// Sent already: ⌘↩ in a one-line field reaches both its own handler and
     /// the dialog's Confirm (the input passes the key on).
     submitted: bool,
@@ -118,16 +121,21 @@ impl NewWorkflowForm {
             origin_scroll: UniformListScrollHandle::new(),
             slot_type,
             reuse: None,
+            agent: if cx.global::<super::Berth>().codex.default {
+                Agent::Codex
+            } else {
+                Agent::Claude
+            },
             submitted: false,
             focus: cx.focus_handle(),
         }
     }
 
-    /// Why the workflow's agent couldn't start, and the fix: it would run on
-    /// this Mac, where Claude Code is signed out (or missing) or Node.js is.
-    fn agent_blocked(&self, cx: &App) -> Option<(&'static str, AgentFix)> {
+    /// Where the workflow's agent would run: the reused slot's placement, or
+    /// the picked type's.
+    fn placement(&self, cx: &App) -> Option<String> {
         let s = self.state.read(cx);
-        let placement = match &self.reuse {
+        match &self.reuse {
             Some(picked) => s
                 .slots
                 .iter()
@@ -139,10 +147,35 @@ impl NewWorkflowForm {
                 .iter()
                 .find(|t| self.slot_type.as_deref() == Some(t.name.as_str()))
                 .map(|t| t.placement.clone()),
-        };
-        let host = placement.is_none_or(|p| p != berth_slot::Placement::Inside.as_str());
-        let why = cx.try_global::<super::EnvGlobal>()?.0.agents_blocked();
-        why.filter(|_| host)
+        }
+    }
+
+    /// The agent runs on this Mac (not inside the slot's environment).
+    fn on_host(&self, cx: &App) -> bool {
+        self.placement(cx)
+            .is_none_or(|p| p != berth_slot::Placement::Inside.as_str())
+    }
+
+    /// The agent it starts on: the pick, but Claude Code in a slot that runs
+    /// its agent inside (Codex runs only on this Mac, ADR 0038).
+    fn agent(&self, cx: &App) -> Agent {
+        if self.on_host(cx) {
+            self.agent
+        } else {
+            Agent::Claude
+        }
+    }
+
+    /// Why the workflow's agent couldn't start, and the fix: it would run on
+    /// this Mac, where its agent is signed out (or missing) or Node.js is.
+    fn agent_blocked(&self, cx: &App) -> Option<(&'static str, AgentFix)> {
+        if !self.on_host(cx) {
+            return None;
+        }
+        let codex = &cx.global::<super::Berth>().codex;
+        cx.try_global::<super::EnvGlobal>()?
+            .0
+            .blocked_for(self.agent(cx), codex)
     }
 
     fn open_sign_in(&mut self, cx: &mut Context<'_, Self>) {
@@ -152,6 +185,22 @@ impl NewWorkflowForm {
     /// Start in an existing slot (`None`: let the user pick one).
     pub fn reuse_slot(&mut self, slot_id: Option<String>, cx: &mut Context<'_, Self>) {
         let slot_id = slot_id.or_else(|| self.first_reusable(cx));
+        // A new conversation in a slot starts on the slot's agent (ADR 0039).
+        let agent = slot_id.as_ref().and_then(|id| {
+            self.state
+                .read(cx)
+                .slots
+                .iter()
+                .find(|e| &e.slot.id == id)
+                .map(|e| e.facts.agent)
+        });
+        if let Some(agent) = agent {
+            self.agent = if agent == Agent::Codex {
+                Agent::Codex
+            } else {
+                Agent::Claude
+            };
+        }
         self.reuse = Some(slot_id);
         cx.notify();
     }
@@ -399,6 +448,7 @@ impl NewWorkflowForm {
             return;
         }
         self.submitted = true;
+        let agent = self.agent(cx);
         let s = self.state.read(cx);
         s.backend.send(Command::NewWorkflow(NewWorkflow {
             repo_id: s.repo_id().to_owned(),
@@ -408,6 +458,7 @@ impl NewWorkflowForm {
             window_id: Some(s.window_id.clone()),
             origin,
             from_workflow: None,
+            agent: Some(agent),
         }));
         cx.emit(DismissEvent);
     }
@@ -472,6 +523,27 @@ fn trust_notice(t: &Tokens, st: &SlotTypeInfo, state: &Entity<RepoState>, cx: &A
                         }),
                 ),
         )
+}
+
+/// What the Agent row says of Codex: its download, or its plan.
+fn codex_note(codex: &crate::backend::CodexInfo) -> String {
+    use crate::backend::{DownloadStatus, ToolState};
+    match &codex.download {
+        DownloadStatus::NotInstalled { .. } => {
+            "downloads from npm the first time (about 150 MB)".to_owned()
+        }
+        DownloadStatus::Downloading { percent, .. } => format!("downloading, {percent}%"),
+        DownloadStatus::Failed { .. } => "its download failed; it tries again".to_owned(),
+        DownloadStatus::Ready { .. } | DownloadStatus::Workspace => match codex.sign_in.state {
+            ToolState::Ok => codex
+                .account
+                .as_ref()
+                .and_then(|a| a.plan.clone())
+                .map_or_else(|| "signed in".to_owned(), |plan| format!("on {plan}")),
+            ToolState::Warn => "signed out".to_owned(),
+            ToolState::Checking | ToolState::Missing => String::new(),
+        },
+    }
 }
 
 /// A labelled field: 12px 500 label (with an optional muted note) above it.
@@ -890,6 +962,64 @@ impl Render for NewWorkflowForm {
                 .child(label)
         };
         let has_slots = !state.slots.is_empty();
+        // ---- the agent (ADR 0038) ----
+        let host = self.on_host(cx);
+        let picked = self.agent(cx);
+        let berth = cx.global::<super::Berth>();
+        let first = berth.provider.provider.new_agent(true);
+        let agent_note = if !host {
+            "this slot type runs its own agent, Claude Code".to_owned()
+        } else if picked == Agent::Codex {
+            codex_note(&berth.codex)
+        } else if first == Agent::Pi {
+            "on the OpenAI-compatible API".to_owned()
+        } else {
+            "what does the work".to_owned()
+        };
+        let agent_tab = |id: &'static str, agent: Agent, label: &'static str| {
+            let enabled = host || agent != Agent::Codex;
+            let tab = mode_tab(id, label, picked == agent && enabled);
+            if enabled {
+                tab.on_click(cx.listener(move |this, _, _, cx| {
+                    this.agent = agent;
+                    cx.notify();
+                }))
+                .into_any_element()
+            } else {
+                tab.opacity(0.45).cursor_default().into_any_element()
+            }
+        };
+        let agent_row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_none()
+                    .ty(ty::META)
+                    .medium()
+                    .text_color(t.text2)
+                    .child("Agent"),
+            )
+            .child(super::kit::shrink(
+                div()
+                    .ty(ty::META)
+                    .text_color(t.text3)
+                    .truncate()
+                    .child(agent_note),
+            ))
+            .child(
+                div()
+                    .ml_auto()
+                    .flex_none()
+                    .flex()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .bg(t.raised)
+                    .rounded(px(6.))
+                    .child(agent_tab("agent-claude", Agent::Claude, first.label()))
+                    .child(agent_tab("agent-codex", Agent::Codex, "Codex")),
+            );
         let blocked = self.agent_blocked(cx);
         let ready = self.origin(cx).is_some()
             && blocked.is_none()
@@ -937,6 +1067,7 @@ impl Render for NewWorkflowForm {
                             .px(px(2.))
                                 .child(super::kit::textarea_sized(&self.custom, gpui_component::Size::Medium)),
                     ))
+                    .child(div().pt(px(4.)).child(agent_row))
                     .child(
                         div()
                             .flex()
@@ -1041,6 +1172,7 @@ impl Render for NewWorkflowForm {
                                         Box::new(crate::keymap::OpenSettings),
                                         cx,
                                     ),
+                                    AgentFix::CodexSignIn => super::sign_in::codex_sign_in(cx),
                                 })),
                         )
                     })

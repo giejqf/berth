@@ -14,5 +14,11 @@ pub fn fix_label(fix: AgentFix) -> &'static str {
         AgentFix::SignIn => "Sign in…",
         AgentFix::GetNode => "Get Node.js",
         AgentFix::SetUpProvider => "Settings…",
+        AgentFix::CodexSignIn => "Sign in to Codex…",
     }
+}
+
+/// Codex's own login in Terminal, after downloading it (ADR 0038).
+pub fn codex_sign_in(cx: &gpui::App) {
+    super::Berth::backend(cx).send(crate::backend::Command::CodexSignIn);
 }

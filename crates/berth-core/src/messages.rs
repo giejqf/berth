@@ -201,6 +201,8 @@ mod tests {
             custom_name: custom.map(Into::into),
             model: None,
             effort: None,
+            codex_model: None,
+            codex_effort: None,
             state: SlotState::Ready,
             state_detail: None,
             checkout_path: None,

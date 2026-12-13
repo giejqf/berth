@@ -1,6 +1,7 @@
 // Sidecar entrypoint: NDJSON over stdio between the app and one agent
-// session: Claude Code's (the Agent SDK), or Pi's (ADR 0033).
+// session: Claude Code's (the Agent SDK), Pi's (ADR 0033) or Codex's (ADR 0038).
 
+import { CodexSession, type CodexSessionDeps } from "./codex.js";
 import { listPast, renamePast } from "./history.js";
 import { createLogger, type Logger } from "./log.js";
 import { NdjsonWriter, parseAppMessage, readLines, type Emitter } from "./ndjson.js";
@@ -85,6 +86,7 @@ export async function run(opts: {
   log: Logger;
   query?: QueryFn;
   pi?: Pick<PiSessionDeps, "load" | "agentDir">;
+  codex?: Pick<CodexSessionDeps, "channel">;
 }): Promise<void> {
   // Out of the environment before any agent runs a command (ADR 0033).
   takeApiKey();
@@ -102,9 +104,10 @@ export async function run(opts: {
       return;
     }
     opts.log.debug({ type: msg.type, id: msg.id }, "app message");
-    // A Pi session is the process's from its start on.
-    if ((msg.type === "session.start" || msg.type === "session.resume") && msg.agent === "pi" && !session.started) {
-      session = new PiSession({ emitter, log: opts.log, ...opts.pi });
+    // A Pi or Codex session is the process's from its start on.
+    if ((msg.type === "session.start" || msg.type === "session.resume") && !session.started) {
+      if (msg.agent === "pi") session = new PiSession({ emitter, log: opts.log, ...opts.pi });
+      else if (msg.agent === "codex") session = new CodexSession({ emitter, log: opts.log, ...opts.codex });
     }
     dispatch(session, msg, emitter);
     if (msg.type === "session.stop") stopped();

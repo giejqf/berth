@@ -117,6 +117,12 @@ pub struct Slot {
     /// slots had numbers).
     #[serde(default)]
     pub number: u32,
+    /// Its model and effort for Codex conversations (ADR 0038); `None` is
+    /// Codex's default.
+    #[serde(default)]
+    pub codex_model: Option<String>,
+    #[serde(default)]
+    pub codex_effort: Option<berth_protocol::Effort>,
 }
 
 /// Why a slot can't take a new workflow right now (reuse, §6.3).

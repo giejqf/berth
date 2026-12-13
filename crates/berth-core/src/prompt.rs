@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use berth_protocol::{
-    DiffPreset, FindingAction, FollowUp, Origin, OriginKind, Prompt, Reopened, Review,
-    ReviewComment,
+    DiffPreset, FindingAction, FollowUp, Handover, MessageDirection, NodePayload, Origin,
+    OriginKind, Prompt, Reopened, Review, ReviewComment,
 };
 
 /// Serialize a Prompt as the next user turn, with review comments grouped by preset:
@@ -89,6 +89,140 @@ pub fn reopen_note(r: &Reopened) -> String {
              changed since. Check `git status` and `git log` before relying on what you remember.)"
         ),
     }
+}
+
+/// What a handover's note keeps of each thing said in the flow, at most.
+const HANDOVER_ITEM: usize = 1_500;
+/// What it keeps of the whole flow, at most: the origin and the latest.
+const HANDOVER_FLOW: usize = 24_000;
+
+/// Leads the first prompt after the conversation was handed to another agent
+/// (ADR 0039): who it comes from, that the checkout is as that agent left it,
+/// and the flow so far as the user followed it (`before`: the nodes ahead of
+/// the handover), the latest kept when it runs long.
+#[must_use]
+pub fn handover_note(h: &Handover, before: &[crate::Node]) -> String {
+    let (from, to) = (h.from.label(), h.to.label());
+    let clip = |s: &str| -> String {
+        let s = s.trim();
+        match s.char_indices().nth(HANDOVER_ITEM) {
+            Some((at, _)) => format!("{}…", &s[..at]),
+            None => s.to_owned(),
+        }
+    };
+    let list = |items: &[String]| {
+        items
+            .iter()
+            .map(|i| format!("\n  - {}", clip(i)))
+            .collect::<String>()
+    };
+    let mut origin = String::new();
+    let mut said: Vec<String> = Vec::new();
+    for n in before.iter().filter(|n| n.branch_id.is_none()) {
+        let item = match &n.payload {
+            NodePayload::Origin(o) => {
+                origin = format!("What the workflow is for: {}", clip(&o.title));
+                if !o.body.trim().is_empty() {
+                    let _ = write!(origin, "\n{}", clip(&o.body));
+                }
+                continue;
+            }
+            NodePayload::Prompt(p) if !p.text.trim().is_empty() => {
+                format!("The user: {}", clip(&p.text))
+            }
+            NodePayload::Decision(d) => format!(
+                "{from} decided: {} ({})",
+                clip(&d.title),
+                clip(&d.rationale)
+            ),
+            NodePayload::Question(q) => match &q.answer {
+                Some(a) => format!(
+                    "{from} asked: {}\nThe user answered: {}",
+                    clip(&q.question),
+                    clip(a)
+                ),
+                None => format!("{from} asked: {}", clip(&q.question)),
+            },
+            NodePayload::Summary(s) => {
+                let mut t = format!("{from} summed up the section. Done:{}", list(&s.done));
+                if !s.remaining.is_empty() {
+                    let _ = write!(t, "\nRemaining:{}", list(&s.remaining));
+                }
+                if !s.follow_ups.is_empty() {
+                    let titles: Vec<String> =
+                        s.follow_ups.iter().map(|f| f.title.clone()).collect();
+                    let _ = write!(t, "\nFollow-ups:{}", list(&titles));
+                }
+                if let Some(notes) = s.notes.as_deref().filter(|n| !n.trim().is_empty()) {
+                    let _ = write!(t, "\nNotes: {}", clip(notes));
+                }
+                t
+            }
+            NodePayload::Reply(r) => format!("{from} replied: {}", clip(&r.message)),
+            NodePayload::Outcome(o) => format!(
+                "{from} recorded the outcome ({}{}): {}",
+                o.kind.as_str(),
+                if o.r#ref.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", o.r#ref)
+                },
+                clip(&o.summary)
+            ),
+            NodePayload::Review(r) => {
+                let findings: Vec<String> = r
+                    .findings
+                    .iter()
+                    .map(|f| match (f.choice, f.note.as_deref()) {
+                        (Some(c), Some(note)) => {
+                            format!("{} — the user: {} ({note})", f.title, c.label())
+                        }
+                        (Some(c), None) => format!("{} — the user: {}", f.title, c.label()),
+                        (None, _) => f.title.clone(),
+                    })
+                    .collect();
+                format!("{from} presented a code review:{}", list(&findings))
+            }
+            NodePayload::Message(m) => match m.direction {
+                MessageDirection::Sent => format!("{from} told {}: {}", m.peer_name, clip(&m.text)),
+                MessageDirection::Received => {
+                    format!("{} told {from}: {}", m.peer_name, clip(&m.text))
+                }
+            },
+            NodePayload::Artifact(a) => {
+                format!("{from} showed the user a file: {}", clip(&a.title))
+            }
+            NodePayload::Handover(earlier) => format!(
+                "(Handed over from {} to {} here.)",
+                earlier.from.label(),
+                earlier.to.label()
+            ),
+            _ => continue,
+        };
+        said.push(item);
+    }
+    // The latest, as much as fits.
+    let mut kept: Vec<&str> = Vec::new();
+    let mut size = origin.len();
+    for item in said.iter().rev() {
+        if size + item.len() > HANDOVER_FLOW {
+            kept.push("(Earlier parts of the conversation are left out.)");
+            break;
+        }
+        size += item.len();
+        kept.push(item);
+    }
+    kept.reverse();
+    let mut note = format!(
+        "(This conversation was handed over to you from {from}. You are {to}, and you go on with it in the same checkout, \
+         where the files are as {from} left them; check `git status` and `git diff` before relying on this. You don't have \
+         {from}'s transcript: here is the conversation so far, as the user followed it.\n\n{origin}"
+    );
+    for item in kept {
+        let _ = write!(note, "\n\n{item}");
+    }
+    note.push(')');
+    note
 }
 
 /// The first turn of a workflow, built from its Origin.

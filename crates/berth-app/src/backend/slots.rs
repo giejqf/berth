@@ -9,7 +9,8 @@ use berth_core::{Engine, Slot, SlotState, SnapshotKind, Workflow, paths, prompt}
 use berth_gh::{Gh, ListState, ReviewCommentInput, ReviewSide};
 use berth_git::{LocalGit, SnapshotIndex};
 use berth_protocol::{
-    AppToSidecar, DiffSide, NodePayload, Origin, OriginKind, SlotRequest, SlotRequestResolved,
+    Agent, AppToSidecar, DiffSide, NodePayload, Origin, OriginKind, SlotRequest,
+    SlotRequestResolved,
 };
 use berth_slot::{Placement, SlotEnv, SlotScript, SlotType};
 
@@ -113,6 +114,7 @@ impl Shared {
         self.emit_models();
         self.emit_quota();
         self.emit_account();
+        self.emit_codex();
         // A type that can't be read is left out; the others still work.
         for e in found.problems {
             tracing::warn!(error = %e, "slot type left out");
@@ -311,7 +313,10 @@ impl Shared {
             base_ref,
             created_at: now_ms(),
             number: 0,
+            codex_model: None,
+            codex_effort: None,
         };
+        let agent = self.starting_agent(req, &slot.placement);
         let wf = {
             let core = self.core();
             core.store.insert_slot(&mut slot)?;
@@ -325,6 +330,9 @@ impl Shared {
             if let Some(from) = &req.from_workflow {
                 core.store.set_workflow_from(&wf.id, from)?;
             }
+            if agent == Agent::Codex {
+                core.store.set_workflow_agent(&wf.id, agent)?;
+            }
             wf
         };
         self.remember_slot_type(&req.repo_id, &ty.name)?;
@@ -332,6 +340,28 @@ impl Shared {
         self.emit_slots(&req.repo_id);
         self.emit_workflow(&wf.id);
         Ok((wf, slot))
+    }
+
+    /// The agent a new workflow starts on (ADR 0038): the one New workflow
+    /// picked, else a follow-up's or requested slot's source's when that is
+    /// Codex, else Settings' default. Codex runs only in slots on this Mac.
+    /// Anything but Codex is decided at its first session, as before (the
+    /// model provider may make it Pi).
+    fn starting_agent(&self, req: &NewWorkflow, placement: &str) -> Agent {
+        if placement == Placement::Inside.as_str() {
+            return Agent::Claude;
+        }
+        if let Some(agent) = req.agent {
+            return agent;
+        }
+        let source = req
+            .from_workflow
+            .as_deref()
+            .and_then(|from| self.core().store.workflow_agent(from).ok());
+        if source == Some(Agent::Codex) {
+            return Agent::Codex;
+        }
+        self.default_agent()
     }
 
     /// The repository's next slot defaults to the type its last one was made
@@ -395,11 +425,15 @@ impl Shared {
         // Record the branch the checkout is on now; earlier work may have moved it.
         self.refresh_branch(&slot).await?;
         let origin = self.enrich_origin(&repo_path, req.origin.clone()).await;
+        let agent = self.starting_agent(req, &slot.placement);
         let (wf, slot) = {
             let core = self.core();
             let wf = Engine::create_workflow(&core.store, slot_id, origin.clone())?;
             if let Some(from) = &req.from_workflow {
                 core.store.set_workflow_from(&wf.id, from)?;
+            }
+            if agent == Agent::Codex {
+                core.store.set_workflow_agent(&wf.id, agent)?;
             }
             (wf, core.store.slot(slot_id)?)
         };
@@ -665,6 +699,7 @@ impl Shared {
                 window_id,
                 origin,
                 from_workflow: Some(workflow_id.to_owned()),
+                agent: None,
             })
             .await
         {

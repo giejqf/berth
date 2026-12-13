@@ -10,9 +10,9 @@ use berth_core::activity::RoundActivity;
 use berth_core::flow::{FlowItem, Lane, SubagentGroup};
 use berth_core::{BranchState, Node, SlotState, WorkflowState, WorkflowView};
 use berth_protocol::{
-    Artifact, CompactTrigger, Compacted, Decision, FollowUp, MessageDirection, MessageStatus,
-    NodePayload, Origin, OriginKind, Outcome, OutcomeKind, Prompt, Question, Refusal, Reopened,
-    Reply, Review, Rewind, SlotMessage, Summary,
+    Artifact, CompactTrigger, Compacted, Decision, FollowUp, Handover, MessageDirection,
+    MessageStatus, NodePayload, Origin, OriginKind, Outcome, OutcomeKind, Prompt, Question,
+    Refusal, Reopened, Reply, Review, Rewind, SlotMessage, Summary,
 };
 use std::f32::consts::FRAC_PI_2;
 
@@ -253,6 +253,7 @@ fn node_row(t: &Tokens, node: &Node, ctx: &RowCtx, line: bool, cx: &mut App) -> 
         NodePayload::Review(r) => review(t, node, r, ctx, line),
         NodePayload::Rewind(r) => rewound(t, node, r, line),
         NodePayload::Reopened(r) => reopened(t, node, r, line),
+        NodePayload::Handover(h) => handover(t, node, h, line),
         NodePayload::Command(c) => command(t, node, c, ctx, line),
         NodePayload::Compacted(c) => compacted(t, node, c, ctx, line),
         NodePayload::Refusal(r) => refusal(t, node, r, line),
@@ -2451,6 +2452,45 @@ fn compacted(t: &Tokens, node: &Node, c: &Compacted, ctx: &RowCtx, line: bool) -
                 )))
                 .children(details_link(t, node, ctx)),
         )
+}
+
+/// Where the conversation went on with another agent (ADR 0039): it took
+/// over from the flow so far, without the transcript before.
+fn handover(t: &Tokens, node: &Node, h: &Handover, line: bool) -> Div {
+    let (from, to) = (h.from.label(), h.to.label());
+    row(
+        t,
+        glyph(t.card, icon("bot", 14., t.text2)),
+        line,
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .pt(px(3.))
+            .pb(px(if line { 20. } else { 12. }))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .semibold()
+                            .child(format!("Handed over to {to}")),
+                    )
+                    .child(
+                        div()
+                            .ty(ty::META)
+                            .text_color(t.text3)
+                            .child(clock(node.created_at)),
+                    ),
+            )
+            .child(div().ty(ty::META).text_color(t.text2).child(format!(
+                "{to} goes on from the flow above, in the checkout as {from} left it. \
+                 Rewinds go back no further than here."
+            ))),
+    )
 }
 
 /// Where a session from the history was opened: this slot's checkout, and

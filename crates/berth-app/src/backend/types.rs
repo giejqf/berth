@@ -118,10 +118,13 @@ pub enum Command {
     DestroySlot {
         slot_id: String,
     },
-    /// The slot's agent model and effort (`None`: the default). A live
-    /// session switches from its next request on.
+    /// The slot's agent, model and effort (`None`: the default). A live
+    /// session switches model and effort from its next request on; another
+    /// agent takes the slot's conversation over (ADR 0039).
     SetSlotAgent {
         slot_id: String,
+        /// Codex, or Claude Code (Pi, as the model provider has it).
+        agent: berth_protocol::Agent,
         model: Option<String>,
         effort: Option<Effort>,
     },
@@ -198,6 +201,12 @@ pub enum Command {
     /// Open Claude Code's own login in Terminal, where the user picks the
     /// account; with one signed in already, this switches (ADR 0030).
     ClaudeSignIn,
+    /// Open Codex's own login in Terminal (downloading Codex first), where
+    /// the user signs in with ChatGPT or an API key (ADR 0038).
+    CodexSignIn,
+    /// The agent New workflow starts on (ADR 0038): Claude Code (or Pi, as
+    /// Settings › Model provider has it) or Codex.
+    SetDefaultAgent(berth_protocol::Agent),
     /// Show `~/.config/berth/connectors` in Finder.
     RevealConnectors,
     /// Change the model provider's setup (ADR 0023).
@@ -267,6 +276,9 @@ pub struct NewWorkflow {
     /// The workflow it comes from: a follow-up of it, or a slot its agent
     /// asked for (ADR 0027).
     pub from_workflow: Option<String>,
+    /// Codex runs it (ADR 0038); `None` is Settings' default agent, or for
+    /// a follow-up or a requested slot, its source's when that is Codex.
+    pub agent: Option<berth_protocol::Agent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -485,13 +497,14 @@ pub struct ProviderInfo {
     pub key_set: bool,
     pub check: ProviderCheck,
     /// Pi's download (ADR 0033).
-    pub pi: PiStatus,
+    pub pi: DownloadStatus,
 }
 
-/// Where Pi stands on this Mac (ADR 0033).
+/// Where an agent Berth downloads from npm stands on this Mac: Pi (ADR
+/// 0033), Codex (ADR 0038).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum PiStatus {
-    /// Run from the workspace: the sidecar's own Pi.
+pub enum DownloadStatus {
+    /// Run from the workspace: the sidecar's own copy.
     #[default]
     Workspace,
     /// Downloaded the first time it's needed.
@@ -500,8 +513,7 @@ pub enum PiStatus {
     },
     Downloading {
         version: String,
-        done: usize,
-        total: usize,
+        percent: u8,
     },
     Ready {
         version: String,
@@ -510,6 +522,23 @@ pub enum PiStatus {
         version: String,
         error: String,
     },
+}
+
+/// Codex as the app shows it (ADR 0038).
+#[derive(Debug, Clone, Default)]
+pub struct CodexInfo {
+    pub download: DownloadStatus,
+    /// Signed in, and how; `blocks_agents` says why its conversations can't
+    /// start (signed out).
+    pub sign_in: ToolStatus,
+    /// Its models, as a Codex session last listed them.
+    pub models: Vec<ModelChoice>,
+    /// Its plan's limits, as a session last reported them.
+    pub quota: Option<berth_core::Quota>,
+    /// Who it works as, as a session last reported it.
+    pub account: Option<berth_protocol::Account>,
+    /// New workflow starts on Codex unless the user picks otherwise.
+    pub default: bool,
 }
 
 /// What listing the OpenAI-compatible API's models found.
@@ -554,6 +583,8 @@ pub enum AgentFix {
     GetNode,
     /// Finish setting up the OpenAI-compatible API, in Settings.
     SetUpProvider,
+    /// Sign Codex in (ADR 0038).
+    CodexSignIn,
 }
 
 impl EnvStatus {
@@ -571,6 +602,29 @@ impl EnvStatus {
                     AgentFix::SignIn
                 };
                 self.claude.blocks_agents.map(|why| (why, fix))
+            })
+    }
+
+    /// Why a conversation on `agent` can't start, and the fix. Codex's
+    /// (ADR 0038) need Node.js, which runs every sidecar, and Codex signed
+    /// in; Claude Code's sign-in doesn't matter to them.
+    #[must_use]
+    pub fn blocked_for(
+        &self,
+        agent: berth_protocol::Agent,
+        codex: &CodexInfo,
+    ) -> Option<(&'static str, AgentFix)> {
+        if agent != berth_protocol::Agent::Codex {
+            return self.agents_blocked();
+        }
+        self.node
+            .blocks_agents
+            .map(|why| (why, AgentFix::GetNode))
+            .or_else(|| {
+                codex
+                    .sign_in
+                    .blocks_agents
+                    .map(|why| (why, AgentFix::CodexSignIn))
             })
     }
 }
@@ -787,6 +841,8 @@ pub enum UiEvent {
     Models(Vec<ModelChoice>),
     /// The model provider's setup and its last check (ADR 0023).
     Provider(Box<ProviderInfo>),
+    /// Codex's download, sign-in, models, limits and account (ADR 0038).
+    Codex(Box<CodexInfo>),
     /// The plan's limits as any session last reported them (ADR 0014);
     /// `None` once Claude Code signs in as someone else.
     Quota(Option<berth_core::Quota>),
@@ -877,4 +933,44 @@ pub enum UpdateStep {
         path: PathBuf,
     },
     Failed(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use berth_protocol::Agent;
+
+    use super::*;
+
+    fn blocking(why: &'static str) -> ToolStatus {
+        ToolStatus {
+            blocks_agents: Some(why),
+            ..ToolStatus::new(ToolState::Warn, "", "")
+        }
+    }
+
+    #[test]
+    fn a_codex_conversation_waits_on_node_and_codex_alone() {
+        let codex = CodexInfo {
+            sign_in: blocking("Codex isn't signed in."),
+            ..CodexInfo::default()
+        };
+        let mut env = EnvStatus {
+            claude: blocking("Claude Code is signed out."),
+            ..EnvStatus::default()
+        };
+        assert_eq!(
+            env.blocked_for(Agent::Codex, &codex),
+            Some(("Codex isn't signed in.", AgentFix::CodexSignIn))
+        );
+        assert_eq!(
+            env.blocked_for(Agent::Claude, &codex),
+            Some(("Claude Code is signed out.", AgentFix::SignIn))
+        );
+        assert_eq!(env.blocked_for(Agent::Codex, &CodexInfo::default()), None);
+        env.node = blocking("No Node.js.");
+        assert_eq!(
+            env.blocked_for(Agent::Codex, &codex),
+            Some(("No Node.js.", AgentFix::GetNode))
+        );
+    }
 }

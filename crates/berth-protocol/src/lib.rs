@@ -53,6 +53,7 @@ pub fn typescript() -> String {
         Review,
         Rewind,
         Reopened,
+        Handover,
         Command,
         CompactTrigger,
         Compacted,

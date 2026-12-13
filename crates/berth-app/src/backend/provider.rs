@@ -213,7 +213,7 @@ impl Shared {
             provider: self.provider(),
             key_set: self.provider_key().is_some(),
             check: lock(&self.provider_check).clone(),
-            pi: self.pi_status(),
+            pi: self.download_status(super::npm_install::Bundle::Pi),
         };
         self.emit(UiEvent::Provider(Box::new(info)));
     }
@@ -240,7 +240,7 @@ impl Shared {
         // Conversations keep the agent they started on; new ones need Pi
         // downloaded (ADR 0033).
         if p.is_openai() && p.agent == berth_protocol::Agent::Pi {
-            self.install_pi_soon();
+            self.install_soon(super::npm_install::Bundle::Pi);
         }
         if !p.is_openai() || p.base_url.is_empty() {
             *lock(&self.provider_check) = ProviderCheck::Unchecked;

@@ -22,7 +22,7 @@ impl Shared {
         // Still downloading (ADR 0029): how far it got, not a `claude` on PATH.
         let installing = self.install_status();
         let claude = claude_binary(&self.launch);
-        let ((claude, auth), node, gh, docker) = tokio::join!(
+        let ((claude, auth), node, gh, docker, _) = tokio::join!(
             async {
                 match installing {
                     Some(s) => (s, None),
@@ -31,7 +31,9 @@ impl Shared {
             },
             check_node(),
             check_gh(),
-            check_docker()
+            check_docker(),
+            // Codex's sign-in, for its conversations alone (ADR 0038).
+            self.check_codex()
         );
         let provider = self.provider();
         if let Some(auth) = auth {
@@ -504,12 +506,12 @@ async fn check_docker() -> ToolStatus {
     }
 }
 
-fn shell_quote(p: &Path) -> String {
+pub(super) fn shell_quote(p: &Path) -> String {
     format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"))
 }
 
 /// Run `command` in a new Terminal window (a `.command` file opens there).
-fn open_in_terminal(command: &str) -> anyhow::Result<()> {
+pub(super) fn open_in_terminal(command: &str) -> anyhow::Result<()> {
     let dir = berth_core::paths::app_support_dir().join("tmp");
     std::fs::create_dir_all(&dir)?;
     let file = dir.join("sign-in.command");

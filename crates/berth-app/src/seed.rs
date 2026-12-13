@@ -882,6 +882,8 @@ impl Seeder<'_> {
             custom_name: None,
             model: None,
             effort: None,
+            codex_model: None,
+            codex_effort: None,
             state: SlotState::Running,
             state_detail: None,
             checkout_path: Some(checkout.to_string_lossy().into_owned()),

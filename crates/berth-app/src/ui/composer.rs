@@ -743,7 +743,7 @@ impl Render for Composer {
                                 .ghost()
                                 .size(Size::S26)
                                 .label(label)
-                                .tooltip("Model and effort for this slot  ⌘⇧M")
+                                .tooltip("Agent, model and effort for this slot  ⌘⇧M")
                                 .on_click(|_, w, cx| w.dispatch_action(Box::new(ChooseModel), cx)),
                         )
                     })
@@ -1137,15 +1137,19 @@ fn closed_row(t: &Tokens) -> impl IntoElement {
 
 /// The selected slot is still being created (`slot.sh create`, then `status`).
 /// Why the selected slot's agent can't run, and the fix: Claude Code is
-/// signed out (or missing), the OpenAI-compatible API isn't set up, or
-/// Node.js is missing, on this Mac, and the slot's agent runs here. An
-/// `inside` slot brings its own.
+/// signed out (or missing), the OpenAI-compatible API isn't set up, Codex
+/// is signed out for a Codex conversation (ADR 0038), or Node.js is missing,
+/// on this Mac, and the slot's agent runs here. An `inside` slot brings its
+/// own.
 fn agent_blocked(state: &super::RepoState, cx: &App) -> Option<(&'static str, AgentFix)> {
-    let host = state
-        .selected()
-        .is_some_and(|e| e.slot.placement != berth_slot::Placement::Inside.as_str());
-    let why = cx.try_global::<super::EnvGlobal>()?.0.agents_blocked();
-    why.filter(|_| host)
+    let entry = state.selected()?;
+    if entry.slot.placement == berth_slot::Placement::Inside.as_str() {
+        return None;
+    }
+    let codex = &cx.global::<super::Berth>().codex;
+    cx.try_global::<super::EnvGlobal>()?
+        .0
+        .blocked_for(entry.facts.agent, codex)
 }
 
 /// The composer's "can't run yet" line, with the way to fix it.
@@ -1168,6 +1172,7 @@ fn blocked_row(t: &Tokens, why: &'static str, fix: AgentFix) -> gpui::Div {
                     AgentFix::SetUpProvider => {
                         window.dispatch_action(Box::new(crate::keymap::OpenSettings), cx);
                     }
+                    AgentFix::CodexSignIn => super::sign_in::codex_sign_in(cx),
                 }),
         )
 }

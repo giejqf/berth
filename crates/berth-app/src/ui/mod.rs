@@ -100,6 +100,9 @@ pub struct Berth {
     /// What agents on this Mac run on: Claude Code's account or an
     /// OpenAI-compatible API (ADR 0023).
     pub provider: crate::backend::ProviderInfo,
+    /// Codex: its download, sign-in, models, limits and account, and
+    /// whether New workflow starts on it (ADR 0038).
+    pub codex: crate::backend::CodexInfo,
     /// The update reminder's window, while it is open (ADR 0036).
     update: Option<(WindowHandle<Root>, WeakEntity<update::UpdateWindow>)>,
     /// Berth looks for updates by itself (`settings.update_check`).
@@ -129,6 +132,7 @@ pub fn init(backend: BackendHandle, events: UnboundedReceiver<UiEvent>, cx: &mut
         keep_awake: true,
         limits: berth_core::AgentLimits::default(),
         provider: crate::backend::ProviderInfo::default(),
+        codex: crate::backend::CodexInfo::default(),
         update: None,
         update_checks: true,
         about: None,
@@ -267,6 +271,10 @@ fn route(event: UiEvent, cx: &mut App) {
         }
         UiEvent::Provider(info) => {
             cx.global_mut::<Berth>().provider = *info;
+            cx.refresh_windows();
+        }
+        UiEvent::Codex(info) => {
+            cx.global_mut::<Berth>().codex = *info;
             cx.refresh_windows();
         }
         UiEvent::Quota(quota) => {

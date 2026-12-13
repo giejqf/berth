@@ -403,10 +403,13 @@ impl FlowView {
                     .flex_row_reverse()
             }
             WorkflowState::Idle if interrupted => chip(t, Tone::Neutral, "Interrupted"),
+            // A handover changes nothing of what waits for review (ADR 0039).
             WorkflowState::Idle
                 if !view
                     .nodes
-                    .last()
+                    .iter()
+                    .rev()
+                    .find(|n| !matches!(n.payload, NodePayload::Handover(_)))
                     .is_some_and(|n| matches!(n.payload, NodePayload::Summary(_))) =>
             {
                 chip(t, Tone::Neutral, "Your turn")
@@ -439,6 +442,9 @@ impl FlowView {
         };
         // Only a round in flight can be interrupted.
         let running = wf.state == WorkflowState::Running;
+        // Codex's steps can't go to the background from Berth (ADR 0038).
+        let backgrounds =
+            running && entry.is_none_or(|e| e.facts.agent != berth_protocol::Agent::Codex);
         let review_open = state.review_open;
         let sections = wf.section_no.saturating_sub(1).max(1);
         let rounds = view.rounds.len();
@@ -546,16 +552,18 @@ impl FlowView {
                     .child(self.tasks.clone())
                     .child(vrule(t))
                     .when(running, |d| {
-                        d.child(
-                            Btn::new("run-in-background")
-                                .ghost()
-                                .label("Background")
-                                .hint("⌘B")
-                                .tooltip("Move the running command or subagent to the background; the round goes on")
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(RunInBackground), cx);
-                                }),
-                        )
+                        d.when(backgrounds, |d| {
+                            d.child(
+                                Btn::new("run-in-background")
+                                    .ghost()
+                                    .label("Background")
+                                    .hint("⌘B")
+                                    .tooltip("Move the running command or subagent to the background; the round goes on")
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(RunInBackground), cx);
+                                    }),
+                            )
+                        })
                         .child(
                             Btn::new("interrupt")
                                 .icon("stop", 12.)

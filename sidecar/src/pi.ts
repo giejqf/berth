@@ -217,7 +217,7 @@ export class PiSession extends BerthHost {
       .filter((s) => s.trim().length > 0)
       .join("\n\n");
     const loader = await this.loader(
-      [berthSystemPrompt({ slotMessages, maxSubagents, pi: true }) + skillsPrompt(msg.connector_skills), msg.system_prompt]
+      [berthSystemPrompt({ slotMessages, maxSubagents, agent: "pi" }) + skillsPrompt(msg.connector_skills), msg.system_prompt]
         .filter((s) => s.trim().length > 0)
         .join("\n\n"),
     );

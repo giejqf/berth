@@ -116,9 +116,17 @@ impl RewindDialog {
         backend: BackendHandle,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        // A handover is as far back as a rewind goes (ADR 0039).
+        let since = view
+            .nodes
+            .iter()
+            .rev()
+            .find(|n| matches!(n.payload, NodePayload::Handover(_)))
+            .map_or(i64::MIN, |n| n.seq);
         let mut points: Vec<Point> = view
             .nodes
             .iter()
+            .filter(|n| n.seq > since)
             .filter_map(|n| {
                 let NodePayload::Prompt(p) = &n.payload else {
                     return None;

@@ -3,7 +3,7 @@
 //! request on, mid-round included (ADR 0007). `None` is the default: the
 //! app's model setting, the model's own effort.
 
-use berth_protocol::{Effort, ModelChoice};
+use berth_protocol::{Agent, Effort, ModelChoice};
 use gpui::{
     App, Context, DismissEvent, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
@@ -123,16 +123,28 @@ pub fn context_note(tokens: u64) -> String {
     }
 }
 
-/// The slot's agent runs on the OpenAI-compatible API: it is on, and the
-/// agent runs on this Mac (an `inside` slot's signs in by itself).
-fn through_proxy(entry: &SlotEntry, cx: &App) -> bool {
-    cx.global::<Berth>().provider.provider.is_openai()
-        && entry.slot.placement != berth_slot::Placement::Inside.as_str()
+/// The slot's conversation runs on Codex, whose models and efforts are its
+/// own and kept apart (ADR 0038).
+fn on_codex(entry: &SlotEntry) -> bool {
+    entry.facts.agent == berth_protocol::Agent::Codex
 }
 
-/// The models a slot's agent can run on.
-fn slot_models(entry: &SlotEntry, cx: &App) -> Vec<ModelChoice> {
-    if through_proxy(entry, cx) {
+/// The slot's agent runs on the OpenAI-compatible API: it is on, and the
+/// agent runs on this Mac (an `inside` slot's signs in by itself); not
+/// Codex (`codex`), which runs on its own sign-in.
+fn through_proxy(entry: &SlotEntry, codex: bool, cx: &App) -> bool {
+    cx.global::<Berth>().provider.provider.is_openai()
+        && entry.slot.placement != berth_slot::Placement::Inside.as_str()
+        && !codex
+}
+
+/// The models the slot's agent can run on: Codex's (`codex`), or Claude
+/// Code's (the provider's through the proxy).
+fn slot_models(entry: &SlotEntry, codex: bool, cx: &App) -> Vec<ModelChoice> {
+    if codex {
+        // As a Codex session last listed them; before one did, its default.
+        cx.global::<Berth>().codex.models.clone()
+    } else if through_proxy(entry, codex, cx) {
         provider_models(&cx.global::<Berth>().provider.provider)
     } else {
         claude_models(cx)
@@ -141,21 +153,43 @@ fn slot_models(entry: &SlotEntry, cx: &App) -> Vec<ModelChoice> {
 
 /// The slot's own model as it applies now: one chosen under the other
 /// provider waits for it, and the slot runs on the default meanwhile.
-fn slot_model(entry: &SlotEntry, cx: &App) -> Option<String> {
+/// Codex's is its own (ADR 0038).
+fn slot_model(entry: &SlotEntry, codex: bool, cx: &App) -> Option<String> {
+    if codex {
+        return entry.slot.codex_model.clone();
+    }
     cx.global::<Berth>()
         .provider
         .provider
-        .slot_model_on(entry.slot.model.as_deref(), through_proxy(entry, cx))
+        .slot_model_on(entry.slot.model.as_deref(), through_proxy(entry, codex, cx))
         .map(str::to_owned)
 }
 
 /// The app's default as it applies to the slot: the setting is the
 /// provider's under it, which an `inside` slot doesn't run on.
-fn slot_default(entry: &SlotEntry, default_model: Option<&str>, cx: &App) -> Option<String> {
+fn slot_default(
+    entry: &SlotEntry,
+    codex: bool,
+    default_model: Option<&str>,
+    cx: &App,
+) -> Option<String> {
+    // Codex's default is its own (its config's), which Berth doesn't name.
+    if codex {
+        return None;
+    }
     let provider_on = cx.global::<Berth>().provider.provider.is_openai();
     default_model
-        .filter(|_| !provider_on || through_proxy(entry, cx))
+        .filter(|_| !provider_on || through_proxy(entry, codex, cx))
         .map(str::to_owned)
+}
+
+/// The slot's effort for an agent.
+fn slot_effort(entry: &SlotEntry, codex: bool) -> Option<Effort> {
+    if codex {
+        entry.slot.codex_effort
+    } else {
+        entry.slot.effort
+    }
 }
 
 /// A model's name as people read it: from its id when that's a Claude model
@@ -170,58 +204,48 @@ pub fn model_name(value: &str, models: &[ModelChoice]) -> String {
 }
 
 /// What the composer's chip says for a slot: "Opus · High", "Default model";
-/// a conversation on Pi says so first, "Pi · gpt-5" (ADR 0033).
+/// a conversation on Pi or Codex says so first, "Pi · gpt-5", "Codex ·
+/// GPT-6.2-Sol · High" (ADR 0033, ADR 0038).
 pub fn agent_label(entry: &SlotEntry, default_model: Option<&str>, cx: &App) -> String {
     let label = model_label_of(entry, default_model, cx);
-    if entry.facts.agent == berth_protocol::Agent::Pi {
-        format!("Pi · {label}")
-    } else {
-        label
+    match entry.facts.agent {
+        berth_protocol::Agent::Claude => label,
+        agent => format!("{} · {label}", agent.label()),
     }
 }
 
 fn model_label_of(entry: &SlotEntry, default_model: Option<&str>, cx: &App) -> String {
-    let models = slot_models(entry, cx);
+    let codex = on_codex(entry);
+    let models = slot_models(entry, codex, cx);
     let model = match (
-        slot_model(entry, cx),
-        slot_default(entry, default_model, cx),
+        slot_model(entry, codex, cx),
+        slot_default(entry, codex, default_model, cx),
     ) {
         (Some(m), _) | (None, Some(m)) => model_name(&m, &models),
         (None, None) => "Default model".to_owned(),
     };
-    match entry.slot.effort {
+    match slot_effort(entry, codex) {
         Some(e) => format!("{model} · {}", e.label()),
         None => model,
     }
 }
 
-pub struct AgentDialog {
-    slot_id: String,
-    slot_title: String,
+/// What the dialog offers for one agent: its models, and the slot's choice.
+struct Choice {
     /// The app's model setting, which `None` stands for.
     default_model: Option<String>,
     models: Vec<ModelChoice>,
     model: Option<String>,
     effort: Option<Effort>,
-    /// The models are the OpenAI-compatible API's: effort is how hard they
-    /// reason.
+    /// The models are the OpenAI-compatible API's, or Codex's: effort is
+    /// how hard they reason.
     reasoning: bool,
-    backend: BackendHandle,
-    focus: FocusHandle,
 }
 
-impl EventEmitter<DismissEvent> for AgentDialog {}
-
-impl AgentDialog {
-    pub fn new(
-        entry: &SlotEntry,
-        default_model: Option<&str>,
-        backend: BackendHandle,
-        cx: &mut Context<'_, Self>,
-    ) -> Self {
-        let mut models = slot_models(entry, cx);
-        let model = slot_model(entry, cx);
-        let default_model = slot_default(entry, default_model, cx);
+impl Choice {
+    fn new(entry: &SlotEntry, codex: bool, default_model: Option<&str>, cx: &App) -> Self {
+        let mut models = slot_models(entry, codex, cx);
+        let model = slot_model(entry, codex, cx);
         // A model set some other way (an id) still shows, so it can be kept.
         if let Some(m) = &model
             && !models.iter().any(|c| &c.value == m)
@@ -234,15 +258,11 @@ impl AgentDialog {
             });
         }
         Self {
-            slot_id: entry.slot.id.clone(),
-            slot_title: slot_title(entry),
-            default_model,
+            default_model: slot_default(entry, codex, default_model, cx),
             models,
             model,
-            effort: entry.slot.effort,
-            reasoning: through_proxy(entry, cx),
-            backend,
-            focus: cx.focus_handle(),
+            effort: slot_effort(entry, codex),
+            reasoning: through_proxy(entry, codex, cx) || codex,
         }
     }
 
@@ -256,22 +276,103 @@ impl AgentDialog {
             None => Effort::ALL.to_vec(),
         }
     }
+}
+
+pub struct AgentDialog {
+    slot_id: String,
+    slot_title: String,
+    /// The agent picked: Codex, or Claude Code (Pi, as the model provider
+    /// has it); the slot's conversation's to start with (ADR 0039).
+    codex: bool,
+    /// What the slot's conversation runs on now.
+    was: Agent,
+    /// Claude Code, or Pi under the OpenAI-compatible API: what "Claude
+    /// Code" runs as here.
+    first: Agent,
+    /// Why the agent can't change now, if it can't.
+    locked: Option<&'static str>,
+    claude: Choice,
+    codex_choice: Choice,
+    backend: BackendHandle,
+    focus: FocusHandle,
+}
+
+impl EventEmitter<DismissEvent> for AgentDialog {}
+
+impl AgentDialog {
+    pub fn new(
+        entry: &SlotEntry,
+        default_model: Option<&str>,
+        backend: BackendHandle,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let was = entry.facts.agent;
+        let inside = entry.slot.placement == berth_slot::Placement::Inside.as_str();
+        let state = entry.workflow.as_ref().map(|w| w.state);
+        let locked = if inside {
+            Some("This slot runs its own agent, Claude Code, inside its environment.")
+        } else if state.is_some_and(berth_core::WorkflowState::is_busy) {
+            Some("The agent is working: switch once the round ends, or interrupt it.")
+        } else if state == Some(berth_core::WorkflowState::AwaitingAnswer) {
+            Some("The agent waits on your answer: switch once you've answered.")
+        } else {
+            None
+        };
+        Self {
+            slot_id: entry.slot.id.clone(),
+            slot_title: slot_title(entry),
+            codex: was == Agent::Codex,
+            was,
+            first: cx.global::<Berth>().provider.provider.new_agent(!inside),
+            locked,
+            claude: Choice::new(entry, false, default_model, cx),
+            codex_choice: Choice::new(entry, true, default_model, cx),
+            backend,
+            focus: cx.focus_handle(),
+        }
+    }
+
+    fn choice(&self) -> &Choice {
+        if self.codex {
+            &self.codex_choice
+        } else {
+            &self.claude
+        }
+    }
+
+    fn choice_mut(&mut self) -> &mut Choice {
+        if self.codex {
+            &mut self.codex_choice
+        } else {
+            &mut self.claude
+        }
+    }
+
+    /// Switch the agent shown (ADR 0039); it applies with the rest.
+    fn pick_agent(&mut self, codex: bool, cx: &mut Context<'_, Self>) {
+        if self.locked.is_none() {
+            self.codex = codex;
+            cx.notify();
+        }
+    }
 
     fn pick_model(&mut self, model: Option<String>, cx: &mut Context<'_, Self>) {
-        self.model = model;
-        if let Some(e) = self.effort
-            && !self.efforts().contains(&e)
+        let choice = self.choice_mut();
+        choice.model = model;
+        if let Some(e) = choice.effort
+            && !choice.efforts().contains(&e)
         {
-            self.effort = None;
+            choice.effort = None;
         }
         cx.notify();
     }
 
     /// ↑ ↓ through Default and the models.
     fn step_model(&mut self, delta: isize, cx: &mut Context<'_, Self>) {
+        let choice = self.choice();
         let mut options: Vec<Option<String>> = vec![None];
-        options.extend(self.models.iter().map(|m| Some(m.value.clone())));
-        let at = options.iter().position(|o| *o == self.model).unwrap_or(0);
+        options.extend(choice.models.iter().map(|m| Some(m.value.clone())));
+        let at = options.iter().position(|o| *o == choice.model).unwrap_or(0);
         let next = at
             .saturating_add_signed(delta)
             .min(options.len().saturating_sub(1));
@@ -280,23 +381,52 @@ impl AgentDialog {
 
     /// ← → through Default and the model's effort levels.
     fn step_effort(&mut self, delta: isize, cx: &mut Context<'_, Self>) {
+        let choice = self.choice_mut();
         let mut options: Vec<Option<Effort>> = vec![None];
-        options.extend(self.efforts().into_iter().map(Some));
-        let at = options.iter().position(|o| *o == self.effort).unwrap_or(0);
+        options.extend(choice.efforts().into_iter().map(Some));
+        let at = options
+            .iter()
+            .position(|o| *o == choice.effort)
+            .unwrap_or(0);
         let next = at
             .saturating_add_signed(delta)
             .min(options.len().saturating_sub(1));
-        self.effort = options[next];
+        choice.effort = options[next];
         cx.notify();
     }
 
     fn apply(&mut self, cx: &mut Context<'_, Self>) {
+        let choice = self.choice();
         self.backend.send(Command::SetSlotAgent {
             slot_id: self.slot_id.clone(),
-            model: self.model.clone(),
-            effort: self.effort,
+            agent: if self.codex {
+                Agent::Codex
+            } else {
+                Agent::Claude
+            },
+            model: choice.model.clone(),
+            effort: choice.effort,
         });
         cx.emit(DismissEvent);
+    }
+
+    /// The Agent row's note: what applying does, or why it can't change.
+    fn agent_note(&self) -> String {
+        if let Some(why) = self.locked {
+            return why.to_owned();
+        }
+        let to = if self.codex { Agent::Codex } else { self.first };
+        if (self.was == Agent::Codex) == self.codex {
+            return format!(
+                "{} works in this slot; a new conversation here starts on it too.",
+                to.label()
+            );
+        }
+        format!(
+            "The conversation goes on with {}: it gets the flow so far, not {}'s transcript.",
+            to.label(),
+            self.was.label()
+        )
     }
 }
 
@@ -348,30 +478,34 @@ impl Render for AgentDialog {
                 })
         };
 
-        let default_note = match &self.default_model {
-            Some(m) => format!("the app's setting, {}", model_name(m, &self.models)),
+        let choice = self.choice();
+        let default_note = match &choice.default_model {
+            Some(m) => format!("the app's setting, {}", model_name(m, &choice.models)),
+            None if self.codex => "Codex's default".to_owned(),
             None => "Claude Code's default".to_owned(),
         };
         let mut list = div().flex().flex_col().gap(px(6.)).child(row(
             "model-default".into(),
-            self.model.is_none(),
+            choice.model.is_none(),
             "Default".to_owned(),
             default_note,
             cx,
             None,
         ));
-        for m in self.models.clone() {
+        let (models, current) = (choice.models.clone(), choice.model.clone());
+        for m in models.clone() {
             list = list.child(row(
                 SharedString::from(format!("model-{}", m.value)),
-                self.model.as_deref() == Some(m.value.as_str()),
-                model_name(&m.value, &self.models),
+                current.as_deref() == Some(m.value.as_str()),
+                model_name(&m.value, &models),
                 m.description.clone(),
                 cx,
                 Some(m.value.clone()),
             ));
         }
 
-        let efforts = self.efforts();
+        let choice = self.choice();
+        let (efforts, effort, reasoning) = (choice.efforts(), choice.effort, choice.reasoning);
         let seg = |id: SharedString, label: &'static str, on: bool| {
             let hover = t.text;
             div()
@@ -403,9 +537,9 @@ impl Render for AgentDialog {
                 .bg(t.raised)
                 .rounded(px(6.))
                 .child(
-                    seg("effort-default".into(), "Default", self.effort.is_none()).on_click(
+                    seg("effort-default".into(), "Default", effort.is_none()).on_click(
                         cx.listener(|this, _, _, cx| {
-                            this.effort = None;
+                            this.choice_mut().effort = None;
                             cx.notify();
                         }),
                     ),
@@ -415,10 +549,10 @@ impl Render for AgentDialog {
                     seg(
                         SharedString::from(format!("effort-{}", e.as_str())),
                         e.label(),
-                        self.effort == Some(e),
+                        effort == Some(e),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.effort = Some(e);
+                        this.choice_mut().effort = Some(e);
                         cx.notify();
                     })),
                 );
@@ -428,15 +562,65 @@ impl Render for AgentDialog {
                 .flex_col()
                 .gap(px(6.))
                 .child(div().flex().child(segs))
-                .when(self.reasoning, |d| {
+                .when(reasoning, |d| {
                     d.child(
                         div()
                             .ty(ty::META)
                             .text_color(t.text3)
-                            .child("How hard the model reasons. Default leaves it to the provider; a model that doesn't reason ignores it."),
+                            .child(if self.codex {
+                                "How hard the model reasons. Default is Codex's own for the model."
+                            } else {
+                                "How hard the model reasons. Default leaves it to the provider; a model that doesn't reason ignores it."
+                            }),
                     )
                 })
         };
+
+        // The agent (ADR 0039): Claude Code (Pi, as the provider has it) or
+        // Codex; changing it hands the conversation over.
+        let locked = self.locked.is_some();
+        let agent_seg = |id: &'static str, label: &'static str, on: bool| {
+            let tab = seg(id.into(), label, on);
+            if locked {
+                tab.opacity(if on { 1. } else { 0.45 }).cursor_default()
+            } else {
+                tab
+            }
+        };
+        let agent_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div().flex().child(
+                    div()
+                        .flex()
+                        .gap(px(2.))
+                        .p(px(2.))
+                        .bg(t.raised)
+                        .rounded(px(6.))
+                        .child(
+                            agent_seg("agent-claude", self.first.label(), !self.codex)
+                                .on_click(cx.listener(|this, _, _, cx| this.pick_agent(false, cx))),
+                        )
+                        .child(
+                            agent_seg("agent-codex", "Codex", self.codex)
+                                .on_click(cx.listener(|this, _, _, cx| this.pick_agent(true, cx))),
+                        ),
+                ),
+            )
+            .child(
+                div()
+                    .ty(ty::META)
+                    .text_color(
+                        if self.locked.is_none() && (self.was == Agent::Codex) != self.codex {
+                            t.attention
+                        } else {
+                            t.text3
+                        },
+                    )
+                    .child(self.agent_note()),
+            );
 
         let this = cx.entity().downgrade();
         let (close, cancel, ok) = (this.clone(), this.clone(), this);
@@ -458,20 +642,33 @@ impl Render for AgentDialog {
             ))
             .child(div().px(px(20.)).pt(px(16.)).child(header(
                 &t,
-                "Model and effort",
+                "Agent, model and effort",
                 Some(&self.slot_title),
                 move |_, cx| {
                     let _ = close.update(cx, |_, cx| cx.emit(DismissEvent));
                 },
             )))
+            // Scrolls when the window is too short for all of it (a long
+            // list of models), between the header and the footer.
             .child(
                 div()
+                    .id("agent-dialog-body")
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap(px(14.))
                     .px(px(20.))
                     .pt(px(12.))
                     .pb(px(20.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(caption("Agent", t.text3))
+                            .child(agent_row),
+                    )
                     .child(
                         div()
                             .flex()
@@ -492,7 +689,11 @@ impl Render for AgentDialog {
             .child(
                 footer(
                     &t,
-                    "For every workflow in this slot. A running agent switches from its next request.",
+                    if self.codex {
+                        "For this slot's Codex conversations. A running one switches from its next turn."
+                    } else {
+                        "For every workflow in this slot. A running agent switches from its next request."
+                    },
                 )
                 .child(
                     Btn::new("agent-cancel")

@@ -7,7 +7,9 @@
 // checksums. Run from the workspace, it falls back to sidecar/node_modules.
 //
 // Pi (ADR 0033) is left out too, and installed on first use: dist/pi.json
-// lists every package pi/package-lock.json pins, with its checksum.
+// lists every package pi/package-lock.json pins, with its checksum. So is
+// Codex (ADR 0038): dist/codex.json names the native package for each Mac
+// CPU of the version package.json pins, with pnpm-lock.yaml's checksum.
 
 import { readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -16,6 +18,7 @@ import { build } from "esbuild";
 
 const SDK = "@anthropic-ai/claude-agent-sdk";
 const PI = "@mariozechner/pi-coding-agent";
+const CODEX = "@openai/codex";
 
 const root = dirname(fileURLToPath(import.meta.url));
 const dist = join(root, "dist");
@@ -119,4 +122,30 @@ for (const [path, p] of Object.entries(piLock.packages)) {
 const piManifest = { version: piVersion, entry: `node_modules/${PI}/dist/index.js`, packages: piPackages };
 writeFileSync(join(dist, "pi.json"), `${JSON.stringify(piManifest, null, 2)}\n`);
 
-console.log(`built ${join(dist, "sidecar.mjs")} (${SDK} ${version} and ${PI} ${piVersion}, ${piPackages.length} packages, left out)`);
+// What the app downloads for Codex: its native package for each Mac CPU
+// (npm publishes them as versions of the same package), unpacked where the
+// npm wrapper would find it. `{target}` in the entry is the CPU's Rust target.
+const codexVersion = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).devDependencies[CODEX];
+if (!/^\d+\.\d+\.\d+$/.test(codexVersion)) throw new Error(`${CODEX} must be pinned to an exact version, not ${codexVersion}`);
+function codexPackage(platform, cpu) {
+  const v = `${codexVersion}-${platform}`;
+  const key = `${CODEX}@${v}`.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  const m = lock.match(new RegExp(`\\n  '?${key}'?:\\n    resolution: \\{integrity: sha512-([A-Za-z0-9+/=]+)\\}`));
+  if (!m) throw new Error(`pnpm-lock.yaml has no sha512 for ${CODEX}@${v}`);
+  return {
+    path: `node_modules/${CODEX}`,
+    url: `https://registry.npmjs.org/${CODEX}/-/codex-${v}.tgz`,
+    sha512: Buffer.from(m[1], "base64").toString("hex"),
+    cpu: [cpu],
+  };
+}
+const codexManifest = {
+  version: codexVersion,
+  entry: `node_modules/${CODEX}/vendor/{target}/bin/codex`,
+  packages: [codexPackage("darwin-arm64", "aarch64"), codexPackage("darwin-x64", "x86_64")],
+};
+writeFileSync(join(dist, "codex.json"), `${JSON.stringify(codexManifest, null, 2)}\n`);
+
+console.log(
+  `built ${join(dist, "sidecar.mjs")} (${SDK} ${version}, ${PI} ${piVersion} in ${piPackages.length} packages and ${CODEX} ${codexVersion}, left out)`,
+);

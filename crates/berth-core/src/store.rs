@@ -30,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0012_viewed_files.sql"),
     include_str!("../migrations/0013_workflow_from.sql"),
     include_str!("../migrations/0014_workflow_agent.sql"),
+    include_str!("../migrations/0015_slot_codex.sql"),
 ];
 
 pub struct Store {
@@ -54,7 +55,7 @@ fn u32_col(v: i64) -> u32 {
     u32::try_from(v).unwrap_or(0)
 }
 
-const SLOT_COLS: &str = "id, repo_id, type, name, state, state_detail, checkout_path, placement, branch, base_ref, created_at, custom_name, model, effort, number";
+const SLOT_COLS: &str = "id, repo_id, type, name, state, state_detail, checkout_path, placement, branch, base_ref, created_at, custom_name, model, effort, number, codex_model, codex_effort";
 const WORKFLOW_COLS: &str = "id, slot_id, origin_json, state, claude_session_id, section_no, total_cost_usd, \
                              last_error, created_at, closed_at";
 const ROUND_COLS: &str = "id, workflow_id, section_no, started_at, ended_at, terminal_kind, nudges, cost_usd, duration_ms";
@@ -68,6 +69,7 @@ const COMMENT_COLS: &str = "id, workflow_id, from_snapshot, to_snapshot, preset,
 fn slot_row(r: &Row<'_>) -> rusqlite::Result<(Slot, String)> {
     let state: String = r.get(4)?;
     let effort: Option<String> = r.get(13)?;
+    let codex_effort: Option<String> = r.get(16)?;
     Ok((
         Slot {
             id: r.get(0)?,
@@ -86,6 +88,10 @@ fn slot_row(r: &Row<'_>) -> rusqlite::Result<(Slot, String)> {
             // An effort this version doesn't know falls back to the default.
             effort: effort.as_deref().and_then(berth_protocol::Effort::parse),
             number: r.get(14)?,
+            codex_model: r.get(15)?,
+            codex_effort: codex_effort
+                .as_deref()
+                .and_then(berth_protocol::Effort::parse),
         },
         state,
     ))
@@ -514,7 +520,7 @@ impl Store {
             s.number = self.free_slot_number(&s.repo_id)?;
         }
         self.conn.execute(
-            &format!("INSERT INTO slots ({SLOT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
+            &format!("INSERT INTO slots ({SLOT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
             params![
                 s.id,
                 s.repo_id,
@@ -530,7 +536,9 @@ impl Store {
                 s.custom_name,
                 s.model,
                 s.effort.map(berth_protocol::Effort::as_str),
-                s.number
+                s.number,
+                s.codex_model,
+                s.codex_effort.map(berth_protocol::Effort::as_str)
             ],
         )?;
         Ok(())
@@ -658,6 +666,24 @@ impl Store {
     ) -> Result<Slot> {
         let n = self.conn.execute(
             "UPDATE slots SET model = ?2, effort = ?3 WHERE id = ?1",
+            params![id, model, effort.map(berth_protocol::Effort::as_str)],
+        )?;
+        if n == 0 {
+            return Err(not_found("slot", id));
+        }
+        self.slot(id)
+    }
+
+    /// The slot's model and effort for Codex conversations (ADR 0038;
+    /// `None`: Codex's default).
+    pub fn set_slot_codex(
+        &self,
+        id: &str,
+        model: Option<&str>,
+        effort: Option<berth_protocol::Effort>,
+    ) -> Result<Slot> {
+        let n = self.conn.execute(
+            "UPDATE slots SET codex_model = ?2, codex_effort = ?3 WHERE id = ?1",
             params![id, model, effort.map(berth_protocol::Effort::as_str)],
         )?;
         if n == 0 {
@@ -887,6 +913,23 @@ impl Store {
         self.conn.execute(
             "UPDATE workflows SET state = ?2, closed_at = NULL WHERE id = ?1",
             params![id, WorkflowState::Idle.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Remove one node (a handover undone, ADR 0039).
+    pub fn delete_node(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM nodes WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// The workflow's session is gone (handed to another agent, ADR 0039):
+    /// the next one starts fresh, with no rewind pending and no context yet.
+    pub fn forget_session(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workflows SET claude_session_id = NULL, resume_at = NULL, resume_drops = NULL, context_json = NULL WHERE id = ?1",
+            params![id],
         )?;
         Ok(())
     }

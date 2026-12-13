@@ -113,11 +113,19 @@ impl Render for UsageMeter {
             .read(cx)
             .selected_view()
             .and_then(|v| v.context.clone());
-        let quota = cx
-            .global::<super::Berth>()
-            .quota
-            .clone()
-            .filter(|q| q.available);
+        // A Codex conversation's plan is Codex's (ADR 0038).
+        let codex = self
+            .state
+            .read(cx)
+            .selected()
+            .is_some_and(|e| e.facts.agent == berth_protocol::Agent::Codex);
+        let berth = cx.global::<super::Berth>();
+        let plan = if codex {
+            berth.codex.quota.clone()
+        } else {
+            berth.quota.clone()
+        };
+        let quota = plan.clone().filter(|q| q.available);
         let outer = context.as_ref().map(ContextUsage::fraction);
         #[allow(clippy::cast_possible_truncation)]
         let inner = quota
@@ -158,17 +166,12 @@ impl Render for UsageMeter {
                 )
             });
         div().relative().child(ring).when_some(fade, |d, fade| {
-            let card = card(
-                &t,
-                context.as_ref(),
-                cx.global::<super::Berth>().quota.as_ref(),
-                now,
-            )
-            .id("usage-card")
-            .occlude()
-            .opacity(fade)
-            .on_hover(cx.listener(|this, on: &bool, _, cx| this.hover(*on, cx)))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)));
+            let card = card(&t, context.as_ref(), plan.as_ref(), codex, now)
+                .id("usage-card")
+                .occlude()
+                .opacity(fade)
+                .on_hover(cx.listener(|this, on: &bool, _, cx| this.hover(*on, cx)))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)));
             // Above the ring, its right edge on the ring's; kept inside the window.
             d.child(
                 div().absolute().top_0().right_0().child(
@@ -244,7 +247,13 @@ fn arc(window: &mut Window, c: Point<Pixels>, r: f32, fraction: f32, color: Hsla
     }
 }
 
-fn card(t: &Tokens, context: Option<&ContextUsage>, quota: Option<&Quota>, now: i64) -> gpui::Div {
+fn card(
+    t: &Tokens,
+    context: Option<&ContextUsage>,
+    quota: Option<&Quota>,
+    codex: bool,
+    now: i64,
+) -> gpui::Div {
     div()
         .w(px(CARD_W))
         .flex()
@@ -260,7 +269,7 @@ fn card(t: &Tokens, context: Option<&ContextUsage>, quota: Option<&Quota>, now: 
         .text_color(t.text2)
         .child(context_section(t, context))
         .child(div().h(px(1.)).bg(t.border))
-        .child(quota_section(t, quota, now))
+        .child(quota_section(t, quota, codex, now))
 }
 
 fn heading(t: &Tokens, title: &str, right: Option<String>) -> impl IntoElement {
@@ -347,7 +356,7 @@ fn context_section(t: &Tokens, context: Option<&ContextUsage>) -> AnyElement {
         .into_any_element()
 }
 
-fn quota_section(t: &Tokens, quota: Option<&Quota>, now: i64) -> AnyElement {
+fn quota_section(t: &Tokens, quota: Option<&Quota>, codex: bool, now: i64) -> AnyElement {
     let title = match quota.and_then(|q| q.plan.as_deref()) {
         Some(plan) => format!("Plan usage · {}", capitalized(plan)),
         None => "Plan usage".to_owned(),
@@ -364,7 +373,11 @@ fn quota_section(t: &Tokens, quota: Option<&Quota>, now: i64) -> AnyElement {
     };
     if !q.available {
         return section
-            .child("Plan limits don't apply: Claude Code signs in with an API key or a cloud provider.")
+            .child(if codex {
+                "Plan limits don't apply: Codex signs in with an API key."
+            } else {
+                "Plan limits don't apply: Claude Code signs in with an API key or a cloud provider."
+            })
             .into_any_element();
     }
     let mut rows = q.limits(now).peekable();

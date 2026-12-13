@@ -17,13 +17,18 @@ If a design decision is not here, it has not been made. Record new decisions her
    edit", "open in editor", or file-tree-with-contents features. The terminal panel
    (§11.1) is a shell in the slot, not an editor: Berth adds nothing to it that opens,
    shows or edits files (no file links, no "open in editor"). ADR 0005.
-2. **Claude Code is the agent; Pi only under an OpenAI-compatible API.** The
-   sidecar talks to the official Claude Agent SDK. The model behind it may be
-   another provider's (an OpenAI-compatible API through Berth's proxy, ADR 0023):
-   the agent, its tools and its sessions are still Claude Code's. Under that API,
-   Settings may pick Pi instead (`@mariozechner/pi-coding-agent`, MIT), which
-   speaks it itself: a second session class in the sidecar behind the same
-   protocol, no agent abstraction in the app, and nothing else (ADR 0033).
+2. **Claude Code is the agent; Pi only under an OpenAI-compatible API; Codex
+   on its own sign-in.** The sidecar talks to the official Claude Agent SDK. The
+   model behind it may be another provider's (an OpenAI-compatible API through
+   Berth's proxy, ADR 0023): the agent, its tools and its sessions are still
+   Claude Code's. Under that API, Settings may pick Pi instead
+   (`@mariozechner/pi-coding-agent`, MIT), which speaks it itself (ADR 0033).
+   OpenAI's Codex (`@openai/codex`, Apache-2.0) is the third, signed in by
+   itself, through its app-server (ADR 0038). The agent is the slot's; changing
+   it hands the slot's conversation over to the other agent, which hears the flow
+   so far (ADR 0039).
+   Each is a session class in the sidecar behind the same protocol; there is no
+   agent abstraction in the app, and nothing else.
 3. **macOS only.** No `#[cfg(windows)]`, no Linux code paths, no cross-platform
    abstractions that cost macOS performance or polish.
 4. **Rust everywhere except the sidecar.** The app is pure Rust on GPUI. The sidecar
@@ -63,9 +68,9 @@ If a design decision is not here, it has not been made. Record new decisions her
 | **Gate** | Anything the repo wants to run before a PR (tests, lint, typecheck). Not a Berth concept; just commands run through the slot's `exec`. |
 | **Integration** | First-class, app-owned: **GitHub** via `gh`. PR, Issue, Branch, Commit, Comment are typed entities in SQLite. |
 | **Connector** | User-defined, global, extensible: a CLI tool plus a `SKILL.md` (§8). Linear, PostHog, etc. Not MCP. |
-| **Sidecar** | The TypeScript process that hosts the agent (the Claude Agent SDK, or Pi's SDK) and Berth's agent tools. One sidecar per active session. |
+| **Sidecar** | The TypeScript process that hosts the agent (the Claude Agent SDK, Pi's SDK, or Codex's app-server, which it runs) and Berth's agent tools. One sidecar per active session. |
 | **Model provider** | What agents on this Mac run on: Claude Code's own account, or an OpenAI-compatible API (OpenAI, OpenRouter, DeepSeek, Ollama, …) whose Responses API or Chat Completions Berth's proxy speaks for Claude Code (ADR 0023, ADR 0025), or Pi speaks itself (ADR 0033). |
-| **Agent** | What runs a conversation: Claude Code, or Pi under an OpenAI-compatible API (`workflows.agent`, ADR 0033). A conversation keeps the one it started on. |
+| **Agent** | What runs a conversation: Claude Code, Pi under an OpenAI-compatible API (ADR 0033), or Codex (ADR 0038) (`workflows.agent`). It is the slot's: changing it hands the conversation over, a fresh session of the other agent told the flow so far (ADR 0039). |
 
 ---
 
@@ -142,8 +147,8 @@ berth/
 ├── sidecar/
 │   ├── package.json             pnpm, Node 22+, TypeScript strict
 │   ├── build.mjs                esbuild bundle -> dist/sidecar.mjs, the SDK and Pi left
-│   │                            out; dist/claude-agent-sdk.json, dist/pi.json (what the
-│   │                            app downloads)
+│   │                            out; dist/claude-agent-sdk.json, dist/pi.json,
+│   │                            dist/codex.json (what the app downloads)
 │   ├── pi/                      Pi as the app installs it: package.json, npm's
 │   │                            package-lock.json (ADR 0033)
 │   ├── src/index.ts             stdio NDJSON loop; starts the session the app asks for
@@ -153,6 +158,9 @@ berth/
 │   ├── src/pi-subagents.ts      Pi's subagents: the `agent` tool, a child session each,
 │                                in the background too (ADR 0034, ADR 0035)
 │   ├── src/pi-load.ts           where Pi is loaded from; its key out of the environment
+│   ├── src/codex.ts             Codex's session on its app-server (ADR 0038);
+│   │                            codex-rpc.ts its JSON-RPC, codex-events.ts its items
+│   │                            in the SDK's shape, codex-types.ts the protocol's slice
 │   ├── src/prompt.ts            Berth's part of the system prompt
 │   ├── src/tools.ts             the "berth" MCP server (app-owned tools)
 │   ├── src/branches.ts          subagent branch tracking from the stream
@@ -184,7 +192,7 @@ berth/
 |---|---|---|
 | UI | **GPUI** (Zed's framework) + `gpui-component` where it fits | Pinned exactly: `gpui-pre =0.3.9` (the crates.io snapshot of zed@93d7456), `gpui-pre-platform =0.3.9` with `runtime_shaders` (builds without Xcode), `gpui-component =0.7.3` (built against that snapshot), with its base `gpui-base =0.7.3` for motion. Bump them together, deliberately. See ADR 0001. |
 | Language | Rust 2024 edition, MSRV = stable at repo creation | `clippy::all` + selected `pedantic` lints; see `Cargo.toml` `[workspace.lints]`. |
-| Agent | **Claude Agent SDK (TypeScript)** in the sidecar; under an OpenAI-compatible API, optionally **Pi** (`@mariozechner/pi-coding-agent`, pinned exactly in `sidecar/pi/` and the sidecar's devDependencies) | Never call `claude` directly from Rust. Pi is downloaded on first use, never shipped (ADR 0033). |
+| Agent | **Claude Agent SDK (TypeScript)** in the sidecar; under an OpenAI-compatible API, optionally **Pi** (`@mariozechner/pi-coding-agent`, pinned exactly in `sidecar/pi/` and the sidecar's devDependencies); per conversation, **Codex** (`@openai/codex`, pinned exactly in the sidecar's devDependencies), its `app-server` run by the sidecar | Never call `claude` or `codex` directly from Rust (but `codex login` and `codex login status`, ADR 0038). Pi and Codex are downloaded on first use, never shipped (ADR 0033, ADR 0038). |
 | Persistence | **SQLite** via `rusqlite` (bundled), embedded migrations | One DB at `~/Library/Application Support/Berth/berth.db`. |
 | Protocol types | `serde` structs in `berth-protocol`, exported with `ts-rs` | `just gen-protocol` regenerates `sidecar/src/protocol.ts`. CI fails if stale. |
 | Diff rendering | Berth's own read-only `ui/diff_view.rs` over `berth-git`'s typed model (a virtualized GPUI `list`; colors from gpui-component's tree-sitter highlighter via the `tree-sitter-languages` feature; the words that changed within a line from `similar`, `ui/word_diff.rs`) | Read-only. No editing widgets. Drawn to the design's 36/36/16 gutter with inline comment cards (ADR 0003, ADR 0026). |
@@ -217,6 +225,7 @@ The event flow is the primary UI. It is an ordered list of **nodes** per workflo
 | `CollectResults` | Sidecar (from that tool_use's result) | `{ branch_id, result_text, duration_ms, cost_usd, tool_calls, touched_files: [path], status: ok \| error \| cancelled }` — closes the branch |
 | `Artifact` | Agent (`present_artifact`) | `{ artifact_id, title, description?, file: FileRef, error? }` — a file the agent made for the user (screenshot, recording, rendered page) |
 | `Reopened` | App (a session was opened from the history) | `{ slot, checkout, branch, from_checkout?, from_branch? }` — where the conversation goes on, and where it ran before when that was another checkout (ADR 0010) |
+| `Handover` | App (the slot's agent changed, ADR 0039) | `{ from, to, session?, resume_at? }` — the conversation goes on with another agent: a fresh session, its first prompt led by the flow so far; `session` and `resume_at` (the old agent's) let a switch straight back take them up again |
 | `Rewind` | App (the user rewound the conversation) | `{ dropped_rounds, from, to }` — marks where a rewind landed: what was dropped, when it ran |
 | `Reply` | Agent (`reply`) | `{ message }` — the agent's answer, Markdown, when the round answered or discussed something and changed nothing to review (ADR 0019) |
 | `Refusal` | Sidecar (`model_refusal_fallback` / `_no_fallback`) | `{ model, fallback_model?, category?, explanation?, subagent }` — the model refused a request; Claude Code went on with its fallback model, or the round stopped (ADR 0016) |
@@ -391,6 +400,10 @@ the main lane.
   the agent reads it with what comes next. It dies with the sidecar (its branch
   cancelled), and the conversation never hears of it. No progress summaries or
   subagent types.
+- **Codex** (ADR 0038). Codex's own subagents run in threads of their own, without
+  Berth's tools; they show as tool steps in the main agent's flow, not as lanes.
+  Subagents at once Off turns them off (Codex's `multi_agent` feature); a number is
+  said in the prompt.
 - **Diffs.** Branch diffs (spawn snapshot → collect snapshot) are best-effort because
   concurrent branches share one checkout. `touched_files` is derived from the branch's
   own Edit/Write/MultiEdit tool events and is authoritative. The section diff remains
@@ -734,7 +747,8 @@ Core tables (see migrations for exact columns):
 ```
 repos            id, path, default_slot_type, created_at
 slots            id, repo_id, type, name, custom_name, state, state_detail, checkout_path, placement, branch,
-                 base_ref, created_at, model, effort, window_id, number
+                 base_ref, created_at, model, effort, window_id, number,
+                 codex_model, codex_effort    # its model and effort for Codex conversations (ADR 0038)
 workflows        id, slot_id, origin_json, state, claude_session_id, section_no, total_cost_usd, last_error,
                  created_at, closed_at, resume_at, opened_at, context_json, resume_drops, status, status_at,
                  from_workflow_id    # the workflow it came from: a follow-up of it, or a slot its agent asked for
@@ -758,7 +772,8 @@ settings         key, value          # last_repo, recent_repos, model, models, q
                                      # openai_fast_model, openai_contexts, openai_catalog
                                      # (ADR 0023, ADR 0025), trusted_slot_types (ADR 0028),
                                      # slot_messages, max_subagents (ADR 0032), openai_agent (ADR 0033),
-                                     # update_check, update_skipped, update_checked_at (ADR 0036)
+                                     # update_check, update_skipped, update_checked_at (ADR 0036),
+                                     # default_agent, codex_models, codex_quota, codex_account (ADR 0038)
 ```
 
 Timestamps are unix epoch milliseconds. `nodes.raw_first/raw_last` are `raw_events.id`
@@ -786,7 +801,7 @@ from `berth-protocol`; the list below is the contract, the Rust types are the tr
 
 **App → sidecar**
 ```
-session.start    { workflow_id, cwd, system_prompt, env, allowed_tools, connector_skills, model?, effort?, title?, agent, pi?,
+session.start    { workflow_id, cwd, system_prompt, env, allowed_tools, connector_skills, model?, effort?, title?, agent, pi?,   # agent: claude | pi | codex
                    slot_messages, max_subagents? }   # Settings' limits (ADR 0032): message_slot offered; subagents at once, 0 = none
 session.resume   { workflow_id, claude_session_id, resume_at?, drops_turn?, cwd, … }   # resume_at: a rewind (ADR 0009); drops_turn: its one turn (ADR 0016)
 session.turn     { text, attachments?: [{ path, mime }], uuid? }   # a Prompt or nudge; images become image blocks; uuid: the turn's in the transcript; during a round it joins it (ADR 0018)
@@ -1014,6 +1029,10 @@ settles nothing (ADR 0013).
   leave focus inside the window (the repo window refocuses itself when focus is lost),
   or bindings stop dispatching.
 - **Terminals** (§11.1): a bottom panel under the flow and composer, as in VS Code.
+- New workflow's **Agent** row picks Claude Code (Pi, as Model provider has it) or
+  Codex for the conversation, starting from Settings' "New workflows start on" (ADR
+  0038), or from the slot's agent when reusing one (ADR 0039); a slot type whose
+  agent runs inside offers Claude Code alone.
 - New workflow's Slot section switches between **New slot** (a type) and **Reuse a
   slot** (the repo's slots with branch and state; the ones that can't be reused are
   dimmed with the reason, and it says when the slot's open workflow will be closed).
@@ -1115,7 +1134,7 @@ settles nothing (ADR 0013).
   hide under the provider, and the Claude Code row says
   what agents run on ("via openrouter.ai"), or blocks them with Settings… until the
   API has a URL and a model. `inside` slots sign in by themselves, as before.
-- **Pi** (ADR 0033; `sidecar/src/pi.ts`, `backend/pi_install.rs`): under an
+- **Pi** (ADR 0033; `sidecar/src/pi.ts`, `backend/npm_install.rs`): under an
   OpenAI-compatible API, Settings › Model provider › Agent picks Claude Code (through
   the proxy) or Pi for new conversations in host slots; picking Pi starts its download,
   and the row says how it goes. A conversation keeps the agent it started on
@@ -1132,6 +1151,25 @@ settles nothing (ADR 0013).
   message mid-round steers; `/compact` is its one slash command. Its subagents are
   Berth's `agent` tool (§5.4, ADR 0034), its only tasks, and the only thing Background
   moves (ADR 0035). No plan limits, suggestions or Claude Code history for it.
+- **Codex** (ADR 0038; `sidecar/src/codex.ts`, `backend/codex.rs`): OpenAI's Codex,
+  chosen for a slot (New workflow's Agent row, Settings' default
+  `settings.default_agent`, or the slot's Agent row, ADR 0039), in host slots. It signs itself in: Settings ›
+  Connections' Codex row says whether it is (`codex login status`), as whom and on
+  what plan, and Sign in… opens `codex login` in Terminal (ChatGPT or an API key),
+  downloading Codex first. Its sign-in lives in the user's `~/.codex`, shared with a
+  Codex they installed; a `model_provider` in Codex's own config needs none. A Codex
+  conversation waits on Node.js and Codex's sign-in alone. The sidecar runs Codex's
+  `app-server` (`BERTH_CODEX_PATH`) on the user's config, with approval `never`, full
+  access, Berth's prompt as developer instructions, Berth's tools as the thread's
+  dynamic tools (kept with it, so a resume has them), Codex's goals off. Its items
+  reach the app in the SDK's shape, named as Claude Code's tools (a command `Bash`, a
+  file change `Write`/`Edit`), and Details names its text "Codex". A message
+  mid-round steers the turn, Interrupt interrupts it, a rewind reverts the thread
+  to the turn it goes back to, `/compact` is its one slash command, a model or
+  effort switch applies from the next turn. Its models, plan limits and account are
+  kept apart from Claude Code's (`settings.codex_*`) and shown for its
+  conversations: the picker, the usage ring, the chip ("Codex · GPT-6.2-Sol ·
+  High"). No Background, tasks, suggestions or cost for it.
 - **Update reminders** (ADR 0036; `backend/update.rs`, `ui/update.rs`,
   `berth_core::update`): a built app asks GitHub's releases API for Berth's releases
   10 s after launch and every 12 hours since its last look (Settings › Updates: Remind
@@ -1172,7 +1210,17 @@ settles nothing (ADR 0013).
   danger at 90%; the context percentage stands beside it. Hovering shows the detail
   card (tokens used of the window, when it compacts, the largest parts; each plan
   window with its use and reset time); a click keeps it open until the next click.
-- **Model and effort** are per slot (`slots.model`, `slots.effort`; ADR 0007): a chip
+- **Agent** (ADR 0039): the slot's is its conversation's, picked at the top of the
+  same dialog (Claude Code, or Pi as the provider has it, | Codex). Changing it hands
+  the conversation over (`Engine::hand_over`): the old session stops and is
+  forgotten, a Handover marker goes in the flow, and the next prompt starts the
+  other agent afresh, led by the flow so far (`prompt::handover_note`: the origin,
+  messages, decisions, answers, summaries, replies, outcome; the latest when it runs
+  long), the checkout as the old agent left it. Not while the agent works or a
+  question or review waits on it (the row says why); switching straight back,
+  before anything happened, undoes it and takes the old session up again.
+- **Model and effort** are per slot (`slots.model`, `slots.effort`; ADR 0007; a
+  Codex conversation's are the slot's `codex_model`, `codex_effort`, ADR 0038): a chip
   in the composer shows them ("Opus · High", "Default model"); it, ⌘⇧M, ⌘K and the
   menu bar open the picker (`ui/agent_dialog.rs`). They change any time: a live session
   switches from the agent's next request (`session.configure`), mid-round included;
@@ -1220,7 +1268,9 @@ settles nothing (ADR 0013).
   session resumes its transcript at the last entry before the message
   (`resumeSessionAt`, the `uuid` kept in `raw_events`; `workflows.resume_at` until the
   agent answers on the new branch). Files are not rewound: the next prompt tells the
-  agent so (`prompt::REWIND_NOTE`). Not while the agent works; a rewind past an
+  agent so (`prompt::REWIND_NOTE`). Not further back than a handover (ADR 0039):
+  to the first message after one, the agent starts afresh, told the flow again. Not
+  while the agent works; a rewind past an
   Outcome reopens the workflow. Questions and reviews are not rewind points (their
   answers resume a round mid-way).
 - Dialogs (New workflow, Settings, ⌘K, confirmations) are drawn by the app
@@ -1408,10 +1458,15 @@ owns it? what node type does it produce?
 - Pi is left out too (ADR 0033): `build.mjs` writes `pi.json` from
   `sidecar/pi/package-lock.json` (each package's install path, tarball, SHA-512, CPU;
   optional ones only when built for macOS), and the app installs those packages in
-  `Application Support/Berth/pi/<version>/` (`backend/pi_install.rs`): downloaded a
+  `Application Support/Berth/pi/<version>/` (`backend/npm_install.rs`): downloaded a
   few at a time, each checked, unpacked parents first into a folder of its own that
   moves into place once complete, no install script run. The built sidecar
   (`BERTH_SIDECAR_DIST`) installs it the same way; `just dev` uses the workspace's.
+- So is Codex (ADR 0038): `build.mjs` writes `codex.json` from `pnpm-lock.yaml`
+  (its native package for each Mac CPU, with its SHA-512, and the binary's path in
+  it), and the app installs it in `Application Support/Berth/codex/<version>/` the
+  same way (`backend/npm_install.rs`). The release check fails if its binary gets
+  into the image.
 - Releases are signed with Berth's Developer ID and notarized, so a download opens
   without Gatekeeper's Open Anyway. `BERTH_SIGN_IDENTITY` names the identity
   ("Developer ID Application: …"): `bundle.sh` signs the connector CLIs, then the
@@ -1436,7 +1491,9 @@ owns it? what node type does it produce?
 - Non-git slots.
 - Any OS other than macOS.
 - Pushing review comments to Linear/PostHog (GitHub only).
-- Agent backends other than Claude Code and Pi; Pi outside an OpenAI-compatible API
+- Agent backends other than Claude Code, Pi and Codex; Codex in `inside` slots, its
+  subagents as lanes, its threads in Open from History, Background for it, and its
+  slash commands but `/compact`; Pi outside an OpenAI-compatible API
   (its own providers and sign-ins), its extensions and prompt templates; Pi's
   subagents of a type (`.claude/agents/`) or of their own, and its commands in the
   background.

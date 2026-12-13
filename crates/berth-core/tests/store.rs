@@ -16,6 +16,8 @@ fn slot(repo_id: &str) -> Slot {
         custom_name: None,
         model: None,
         effort: None,
+        codex_model: None,
+        codex_effort: None,
         state: SlotState::Ready,
         state_detail: None,
         checkout_path: Some("/tmp/co".into()),
@@ -143,6 +145,8 @@ fn slots_are_grouped_into_windows() {
             custom_name: None,
             model: None,
             effort: None,
+            codex_model: None,
+            codex_effort: None,
             state: SlotState::Ready,
             state_detail: None,
             checkout_path: Some(format!("/tmp/{name}")),
@@ -510,7 +514,9 @@ fn a_workflow_knows_where_it_came_from_and_whom_it_messaged() {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
             "ALTER TABLE workflows DROP COLUMN from_workflow_id;
-             ALTER TABLE workflows DROP COLUMN agent;",
+             ALTER TABLE workflows DROP COLUMN agent;
+             ALTER TABLE slots DROP COLUMN codex_model;
+             ALTER TABLE slots DROP COLUMN codex_effort;",
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 12).unwrap();

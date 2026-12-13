@@ -235,7 +235,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "⌘⇧M",
-        label: "Model and effort for the selected slot",
+        label: "Agent, model and effort for the selected slot",
         group: "Global",
     },
     Shortcut {
@@ -545,7 +545,7 @@ pub fn palette_actions() -> Vec<(&'static str, &'static str, Box<dyn Action>)> {
             Box::new(NewWorkflowHere),
         ),
         ("Open from history…", "⌘Y", Box::new(OpenHistory)),
-        ("Model and effort…", "⌘⇧M", Box::new(ChooseModel)),
+        ("Agent, model and effort…", "⌘⇧M", Box::new(ChooseModel)),
         (
             "New workflow from a GitHub issue",
             "⌘⇧I",

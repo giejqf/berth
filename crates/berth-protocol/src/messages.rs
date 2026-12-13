@@ -56,7 +56,7 @@ pub struct SessionStart {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub max_subagents: Option<u32>,
-    /// Which agent runs the session (ADR 0033).
+    /// Which agent runs the session (ADR 0033, ADR 0038).
     #[serde(default)]
     pub agent: Agent,
     /// For Pi: the OpenAI-compatible API it talks to. Its key is in the
@@ -66,14 +66,15 @@ pub struct SessionStart {
     pub pi: Option<PiProvider>,
 }
 
-/// The agent a session runs: Claude Code, or Pi under an OpenAI-compatible
-/// provider (ADR 0033).
+/// The agent a session runs: Claude Code, Pi under an OpenAI-compatible
+/// provider (ADR 0033), or Codex on its own sign-in (ADR 0038).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum Agent {
     #[default]
     Claude,
     Pi,
+    Codex,
 }
 
 impl Agent {
@@ -82,16 +83,17 @@ impl Agent {
         match self {
             Self::Claude => "claude",
             Self::Pi => "pi",
+            Self::Codex => "codex",
         }
     }
 
     /// The stored value; anything else is Claude Code.
     #[must_use]
     pub fn parse(value: &str) -> Self {
-        if value == "pi" {
-            Self::Pi
-        } else {
-            Self::Claude
+        match value {
+            "pi" => Self::Pi,
+            "codex" => Self::Codex,
+            _ => Self::Claude,
         }
     }
 
@@ -101,6 +103,7 @@ impl Agent {
         match self {
             Self::Claude => "Claude Code",
             Self::Pi => "Pi",
+            Self::Codex => "Codex",
         }
     }
 }

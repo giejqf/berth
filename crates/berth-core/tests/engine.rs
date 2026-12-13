@@ -8,10 +8,11 @@ use berth_core::{
     ids::{new_id, now_ms},
 };
 use berth_protocol::{
-    BranchCollected, BranchSpawned, BranchStatus, Decision, DiffPreset, DiffSide, FindingAction,
-    FindingInput, FindingLevel, NodeArtifact, NodeDecision, NodeOutcome, NodePayload, NodeQuestion,
-    NodeReview, NodeSummary, Origin, OriginKind, Outcome, OutcomeKind, RawEvent, RoundEnded,
-    SessionCost, SessionError, SessionStarted, SidecarToApp, Summary, TerminalKind,
+    Agent, BranchCollected, BranchSpawned, BranchStatus, Decision, DiffPreset, DiffSide,
+    FindingAction, FindingInput, FindingLevel, NodeArtifact, NodeDecision, NodeOutcome,
+    NodePayload, NodeQuestion, NodeReview, NodeSummary, Origin, OriginKind, Outcome, OutcomeKind,
+    RawEvent, RoundEnded, SessionCost, SessionError, SessionStarted, SidecarToApp, Summary,
+    TerminalKind,
 };
 
 fn setup() -> (Store, Engine, String) {
@@ -25,6 +26,8 @@ fn setup() -> (Store, Engine, String) {
         custom_name: None,
         model: None,
         effort: None,
+        codex_model: None,
+        codex_effort: None,
         state: SlotState::Ready,
         state_detail: None,
         checkout_path: Some("/tmp/co".into()),
@@ -1928,4 +1931,124 @@ fn messages_between_slots_wake_join_and_stop_at_the_guard() {
         Engine::dismiss_message(&store, &api, &held.message_id).is_err(),
         "settled once"
     );
+}
+
+#[test]
+fn handing_over_starts_the_other_agent_afresh_told_the_flow() {
+    let (store, mut engine, wf) = setup();
+    engine.session_started(&wf);
+    store.set_claude_session(&wf, "claude-1").unwrap();
+    let first = engine
+        .submit_prompt(&store, &wf, "add a health check", vec![], false)
+        .unwrap();
+    engine
+        .apply(&store, &wf, &entry(1, "assistant", "u1"))
+        .unwrap();
+    engine
+        .apply(&store, &wf, &decision("Serve a plain file", None))
+        .unwrap();
+    engine
+        .apply(&store, &wf, &summary("added health.txt"))
+        .unwrap();
+    engine
+        .apply(&store, &wf, &ended(TerminalKind::WriteSummary, None))
+        .unwrap();
+
+    engine.hand_over(&store, &wf, Agent::Codex).unwrap();
+    assert_eq!(store.workflow(&wf).unwrap().claude_session_id, None);
+    assert_eq!(store.workflow_agent(&wf).unwrap(), Agent::Codex);
+    let nodes = store.workflow_view(&wf).unwrap().nodes;
+    assert!(matches!(
+        &nodes.last().unwrap().payload,
+        NodePayload::Handover(h) if h.from == Agent::Claude && h.to == Agent::Codex
+    ));
+    // On the same agent again: nothing changes.
+    assert!(
+        engine
+            .hand_over(&store, &wf, Agent::Codex)
+            .unwrap()
+            .is_empty()
+    );
+    // Back before anything happened: undone, Claude Code's session again.
+    engine.hand_over(&store, &wf, Agent::Claude).unwrap();
+    assert_eq!(store.workflow_agent(&wf).unwrap(), Agent::Claude);
+    assert_eq!(
+        store.workflow(&wf).unwrap().claude_session_id.as_deref(),
+        Some("claude-1")
+    );
+    assert!(
+        !store
+            .workflow_view(&wf)
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| matches!(n.payload, NodePayload::Handover(_)))
+    );
+    engine.hand_over(&store, &wf, Agent::Codex).unwrap();
+
+    // Codex's first prompt carries the flow so far, and only that one does.
+    let second = engine
+        .submit_prompt(&store, &wf, "now the readme", vec![], false)
+        .unwrap();
+    assert!(
+        second.turn_text.starts_with(
+            "(This conversation was handed over to you from Claude Code. You are Codex"
+        ),
+        "{}",
+        second.turn_text
+    );
+    for part in [
+        "add a health check",
+        "Serve a plain file",
+        "added health.txt",
+        "now the readme",
+    ] {
+        assert!(
+            second.turn_text.contains(part),
+            "{part}: {}",
+            second.turn_text
+        );
+    }
+    engine
+        .apply(&store, &wf, &entry(2, "assistant", "codex-turn"))
+        .unwrap();
+    engine
+        .apply(&store, &wf, &ended(TerminalKind::Reply, None))
+        .unwrap();
+    let third = engine
+        .submit_prompt(&store, &wf, "and the changelog", vec![], false)
+        .unwrap();
+    assert!(!third.turn_text.contains("handed over"));
+    engine
+        .apply(&store, &wf, &ended(TerminalKind::Reply, None))
+        .unwrap();
+
+    // A rewind goes no further back than the handover...
+    let err = engine.rewind(&store, &wf, &first.node.id).unwrap_err();
+    assert!(err.to_string().contains("handed over"), "{err}");
+    // ...and back to the first message after it, Codex starts afresh.
+    store.set_claude_session(&wf, "codex-thread").unwrap();
+    engine.rewind(&store, &wf, &second.node.id).unwrap();
+    assert_eq!(store.workflow(&wf).unwrap().claude_session_id, None);
+    assert_eq!(store.workflow_resume_at(&wf).unwrap(), None);
+    let again = engine
+        .submit_prompt(&store, &wf, "now the readme", vec![], false)
+        .unwrap();
+    assert!(
+        again
+            .turn_text
+            .contains("handed over to you from Claude Code")
+    );
+}
+
+#[test]
+fn a_handover_waits_until_the_agent_is_done() {
+    let (store, mut engine, wf) = setup();
+    engine.session_started(&wf);
+    engine
+        .submit_prompt(&store, &wf, "one", vec![], false)
+        .unwrap();
+    let err = engine.hand_over(&store, &wf, Agent::Codex).unwrap_err();
+    assert!(err.to_string().contains("interrupt"), "{err}");
+    assert_eq!(store.workflow_agent(&wf).unwrap(), Agent::Claude);
 }

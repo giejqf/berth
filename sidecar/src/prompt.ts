@@ -1,6 +1,7 @@
 // Berth's part of the agent's system prompt (§5.2), appended to the agent's
-// own: Claude Code's, or Pi's (ADR 0033). It says what the agent may do
-// beyond its slot as Settings has it (ADR 0032).
+// own: Claude Code's, Pi's (ADR 0033), or Codex's developer instructions (ADR
+// 0038). It says what the agent may do beyond its slot as Settings has it
+// (ADR 0032).
 
 /** What Settings lets the agent do beyond its slot (ADR 0032), and which
  * agent it is. */
@@ -9,15 +10,17 @@ export interface AgentLimits {
   slotMessages: boolean;
   /** The most subagents at once; 0, none; undefined, no limit of Berth's. */
   maxSubagents?: number;
-  /** Pi: no `AskUserQuestion`, no `Artifact` tool; subagents through
-   * Berth's `agent` tool (ADR 0034). */
-  pi?: boolean;
+  /** Which agent reads it; Claude Code when absent. Pi and Codex have no
+   * `AskUserQuestion` or `Artifact` tool; Pi's subagents are Berth's `agent`
+   * tool (ADR 0034), Codex's its own, without berth tools (ADR 0038). */
+  agent?: "claude" | "pi" | "codex";
 }
 
 /** Berth's part of the system prompt, for what the agent may do. */
 export function berthSystemPrompt(limits: AgentLimits): string {
   const max = limits.maxSubagents;
-  const claude = !limits.pi;
+  const agent = limits.agent ?? "claude";
+  const claude = agent === "claude";
   return [
     `You are working inside Berth. The user never reads or edits code: they follow your decisions, answer your questions, review diffs, and ship pull requests.
 
@@ -43,14 +46,18 @@ How to work:
     ...(limits.slotMessages ? [MESSAGE_SLOT_PROMPT] : []),
     `- When you make something the user should see (a screenshot, a screen recording, a rendered chart or page, a report), save it to a file and call \`present_artifact\` with its path and a short title. Never paste images or long output into text.
 - Files the user attached are listed at the end of their message, with paths you can read; attached images are also shown to you directly.`,
-    ...(limits.pi && max !== 0 ? [PI_AGENT_PROMPT] : []),
+    ...(agent === "pi" && max !== 0 ? [PI_AGENT_PROMPT] : []),
     ...(max === undefined || max === 0
       ? []
       : [
           `- Run at most ${max} ${max === 1 ? "subagent" : "subagents"} at a time (the user's setting in Berth); start another once one has finished.`,
         ]),
     // Without subagents, Claude Code's Agent tool isn't on offer either.
-    ...(max === 0 ? [] : ["- Subagents may only call `record_decision`; they report everything else back to you."]),
+    ...(max === 0
+      ? []
+      : agent === "codex"
+        ? ["- Subagents have no berth tools: what they find or decide reaches the user through you."]
+        : ["- Subagents may only call `record_decision`; they report everything else back to you."]),
   ].join("\n");
 }
 

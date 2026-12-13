@@ -381,6 +381,22 @@ pub struct Reopened {
     pub from_branch: Option<String>,
 }
 
+/// The conversation went on with another agent (ADR 0039): from here a fresh
+/// session of `to`, told the flow so far; `from`'s session ended here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct Handover {
+    pub from: crate::Agent,
+    pub to: crate::Agent,
+    /// `from`'s session as it ended, and a rewind it had pending: a switch
+    /// back before anything else happened takes them up again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resume_at: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Decision {
     pub title: String,
@@ -562,6 +578,7 @@ pub enum NodeKind {
     Review,
     Rewind,
     Reopened,
+    Handover,
     Command,
     Compacted,
     Refusal,
@@ -570,7 +587,7 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 17] = [
+    pub const ALL: [NodeKind; 18] = [
         Self::Origin,
         Self::Prompt,
         Self::Question,
@@ -583,6 +600,7 @@ impl NodeKind {
         Self::Review,
         Self::Rewind,
         Self::Reopened,
+        Self::Handover,
         Self::Command,
         Self::Compacted,
         Self::Refusal,
@@ -605,6 +623,7 @@ impl NodeKind {
             Self::Review => "review",
             Self::Rewind => "rewind",
             Self::Reopened => "reopened",
+            Self::Handover => "handover",
             Self::Command => "command",
             Self::Compacted => "compacted",
             Self::Refusal => "refusal",
@@ -637,6 +656,7 @@ pub enum NodePayload {
     Review(Review),
     Rewind(Rewind),
     Reopened(Reopened),
+    Handover(Handover),
     Command(Command),
     Compacted(Compacted),
     Refusal(Refusal),
@@ -660,6 +680,7 @@ impl NodePayload {
             Self::Review(_) => NodeKind::Review,
             Self::Rewind(_) => NodeKind::Rewind,
             Self::Reopened(_) => NodeKind::Reopened,
+            Self::Handover(_) => NodeKind::Handover,
             Self::Command(_) => NodeKind::Command,
             Self::Compacted(_) => NodeKind::Compacted,
             Self::Refusal(_) => NodeKind::Refusal,
@@ -683,6 +704,7 @@ impl NodePayload {
             Self::Review(p) => serde_json::to_string(p),
             Self::Rewind(p) => serde_json::to_string(p),
             Self::Reopened(p) => serde_json::to_string(p),
+            Self::Handover(p) => serde_json::to_string(p),
             Self::Command(p) => serde_json::to_string(p),
             Self::Compacted(p) => serde_json::to_string(p),
             Self::Refusal(p) => serde_json::to_string(p),
@@ -706,6 +728,7 @@ impl NodePayload {
             NodeKind::Review => Self::Review(serde_json::from_str(json)?),
             NodeKind::Rewind => Self::Rewind(serde_json::from_str(json)?),
             NodeKind::Reopened => Self::Reopened(serde_json::from_str(json)?),
+            NodeKind::Handover => Self::Handover(serde_json::from_str(json)?),
             NodeKind::Command => Self::Command(serde_json::from_str(json)?),
             NodeKind::Compacted => Self::Compacted(serde_json::from_str(json)?),
             NodeKind::Refusal => Self::Refusal(serde_json::from_str(json)?),

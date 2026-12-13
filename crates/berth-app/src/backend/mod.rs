@@ -4,12 +4,13 @@
 
 mod agent_sdk;
 mod awake;
+mod codex;
 mod env;
 mod files;
 mod history;
 mod launch;
 mod messages;
-mod pi_install;
+mod npm_install;
 mod provider;
 mod review;
 mod session;
@@ -88,8 +89,10 @@ pub(crate) struct Shared {
     /// What each live session's agent was given of Settings' limits when it
     /// started (ADR 0032): a change restarts the ones it concerns.
     session_limits: Mutex<HashMap<String, berth_core::AgentLimits>>,
-    /// Pi's download (ADR 0033).
-    pi_installer: pi_install::PiInstaller,
+    /// Pi's and Codex's downloads (ADR 0033, ADR 0038).
+    installers: npm_install::Installers,
+    /// Whether Codex is signed in, as the last check found (ADR 0038).
+    codex_status: Mutex<ToolStatus>,
     /// Workflows whose session runs a task: a subagent, a command (ADR 0022).
     tasks: Mutex<HashSet<String>>,
     /// Keeps the Mac awake while agents work.
@@ -142,7 +145,8 @@ pub fn start(rt: &tokio::runtime::Handle, ui: UnboundedSender<UiEvent>) -> Resul
         diff_cache: Mutex::default(),
         restart_after_round: Mutex::default(),
         session_limits: Mutex::default(),
-        pi_installer: pi_install::PiInstaller::default(),
+        installers: npm_install::Installers::default(),
+        codex_status: Mutex::default(),
         tasks: Mutex::default(),
         awake: awake::Awake::start(),
         proxy: tokio::sync::OnceCell::new(),
@@ -262,6 +266,8 @@ impl Shared {
             | Command::RefreshEnvironment
             | Command::ToolAuth { .. }
             | Command::ClaudeSignIn
+            | Command::CodexSignIn
+            | Command::SetDefaultAgent(_)
             | Command::EditProvider(_)
             | Command::CheckProvider
             | Command::RevealConnectors
@@ -439,9 +445,10 @@ impl Shared {
             Command::DestroySlot { slot_id } => self.destroy_slot(&slot_id).await,
             Command::SetSlotAgent {
                 slot_id,
+                agent,
                 model,
                 effort,
-            } => self.set_slot_agent(&slot_id, model, effort),
+            } => self.set_slot_agent(&slot_id, agent, model, effort).await,
             Command::TrustSlotType { repo_id, name } => self.trust_slot_type(&repo_id, &name),
             Command::RenameSlot { slot_id, name } => {
                 let name = name.as_deref().map(str::trim).filter(|n| !n.is_empty());
@@ -559,6 +566,7 @@ impl Shared {
                     window_id,
                     origin: berth_core::prompt::follow_up_origin(&follow_up),
                     from_workflow: Some(workflow_id.clone()),
+                    agent: None,
                 };
                 let (wf, _) = self.prepare_workflow(&req).await?;
                 self.provision(&wf).await
@@ -591,7 +599,10 @@ impl Shared {
             Command::CheckEnvironment => {
                 self.install_agent();
                 if self.provider().agent == berth_protocol::Agent::Pi {
-                    self.install_pi_soon();
+                    self.install_soon(npm_install::Bundle::Pi);
+                }
+                if self.codex_wanted() {
+                    self.install_soon(npm_install::Bundle::Codex);
                 }
                 self.check_environment().await;
                 Ok(())
@@ -602,6 +613,8 @@ impl Shared {
             }
             Command::ToolAuth { tool, sign_in } => self.tool_auth(&tool, sign_in).await,
             Command::ClaudeSignIn => self.claude_sign_in().await,
+            Command::CodexSignIn => self.codex_sign_in().await,
+            Command::SetDefaultAgent(agent) => self.set_default_agent(agent),
             Command::RevealConnectors => {
                 let dir = berth_connectors::default_connectors_dir();
                 std::fs::create_dir_all(&dir)?;
@@ -746,14 +759,21 @@ impl Shared {
             let raw = core
                 .store
                 .raw_events(workflow_id, first, last, Some(lane.as_deref()))?;
-            (raw, self.checkout_of(&core, workflow_id), lane.is_some())
+            let agent = core.store.workflow_agent(workflow_id).unwrap_or_default();
+            (
+                raw,
+                self.checkout_of(&core, workflow_id),
+                lane.is_some(),
+                agent,
+            )
         };
-        let (raw, cwd, subagent) = raw;
+        let (raw, cwd, subagent, agent) = raw;
         let entries = berth_core::transcript::render(
             &raw,
             berth_core::transcript::Context {
                 cwd: cwd.as_deref(),
                 subagent,
+                agent,
             },
         );
         self.emit(UiEvent::Details {
@@ -783,9 +803,10 @@ impl Shared {
             let raw = core
                 .store
                 .raw_events(workflow_id, first, last, Some(None))?;
-            (raw, self.checkout_of(&core, workflow_id))
+            let agent = core.store.workflow_agent(workflow_id).unwrap_or_default();
+            (raw, self.checkout_of(&core, workflow_id), agent)
         };
-        let (raw, cwd) = raw;
+        let (raw, cwd, agent) = raw;
         self.emit(UiEvent::Details {
             workflow_id: workflow_id.to_owned(),
             node_id: String::new(),
@@ -794,6 +815,7 @@ impl Shared {
                 berth_core::transcript::Context {
                     cwd: cwd.as_deref(),
                     subagent: false,
+                    agent,
                 },
             ),
         });

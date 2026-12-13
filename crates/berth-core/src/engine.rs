@@ -7,10 +7,10 @@
 use std::collections::{HashMap, HashSet};
 
 use berth_protocol::{
-    BranchStatus, CollectResults, Decision, Finding, FindingAction, MessageDirection,
-    MessageStatus, NodePayload, Origin, Outcome, Prompt, Question, Reopened, Review, ReviewComment,
-    Rewind, SidecarToApp, SlotMessage, SlotMessageRequest, SlotRequest, SubagentSpawn, Summary,
-    TerminalKind,
+    Agent, BranchStatus, CollectResults, Decision, Finding, FindingAction, Handover,
+    MessageDirection, MessageStatus, NodePayload, Origin, Outcome, Prompt, Question, Reopened,
+    Review, ReviewComment, Rewind, SidecarToApp, SlotMessage, SlotMessageRequest, SlotRequest,
+    SubagentSpawn, Summary, TerminalKind,
 };
 
 use crate::activity::RoundActivity;
@@ -376,6 +376,84 @@ impl Engine {
         Ok((wf, fx))
     }
 
+    /// Hand the conversation over to `to` (ADR 0039): the next prompt starts
+    /// a fresh session of it, told the flow so far, in the same checkout. The
+    /// session before is gone (the caller stops it), and a Handover marker
+    /// says where, once the conversation has begun. `to` is what will run:
+    /// Codex, or what the model provider makes of Claude Code (Pi). Nothing
+    /// changes between Claude Code and Pi, which the provider decides. Not
+    /// while the agent works, nor while a question or review waits on it.
+    pub fn hand_over(
+        &mut self,
+        store: &Store,
+        workflow_id: &str,
+        to: Agent,
+    ) -> Result<Vec<Effect>> {
+        let wf = store.workflow(workflow_id)?;
+        let from = store.workflow_agent(workflow_id)?;
+        if (from == Agent::Codex) == (to == Agent::Codex) {
+            return Ok(Vec::new());
+        }
+        if wf.state.is_busy() {
+            return Err(CoreError::InvalidTransition(
+                "the agent is working; interrupt it before handing the conversation over"
+                    .to_owned(),
+            ));
+        }
+        if wf.state == WorkflowState::AwaitingAnswer {
+            return Err(CoreError::InvalidTransition(
+                "the agent waits on your answer; answer it before handing the conversation over"
+                    .to_owned(),
+            ));
+        }
+        self.live.remove(workflow_id);
+        let fx = vec![
+            Effect::Activity {
+                workflow_id: workflow_id.to_owned(),
+                activity: None,
+            },
+            Effect::FlowChanged {
+                workflow_id: workflow_id.to_owned(),
+            },
+        ];
+        // Back to the agent it came from before anything else happened: the
+        // handover is undone, that agent's session taken up again.
+        let nodes = store.nodes(workflow_id)?;
+        let latest_round = store.rounds(workflow_id)?.last().map(|r| r.started_at);
+        if let Some(last) = nodes.iter().rev().find(|n| n.branch_id.is_none())
+            && let NodePayload::Handover(h) = &last.payload
+            && (h.from == Agent::Codex) == (to == Agent::Codex)
+            && latest_round.is_none_or(|at| at < last.created_at)
+        {
+            store.delete_node(&last.id)?;
+            store.set_workflow_agent(workflow_id, h.from)?;
+            store.forget_session(workflow_id)?;
+            if let Some(session) = &h.session {
+                store.set_claude_session(workflow_id, session)?;
+            }
+            store.set_workflow_resume_at(workflow_id, h.resume_at.as_deref())?;
+            return Ok(fx);
+        }
+        let resume_at = store.workflow_resume_at(workflow_id)?;
+        store.set_workflow_agent(workflow_id, to)?;
+        store.forget_session(workflow_id)?;
+        if wf.claude_session_id.is_some() || !store.rounds(workflow_id)?.is_empty() {
+            store.insert_node(
+                workflow_id,
+                None,
+                None,
+                NodePayload::Handover(Handover {
+                    from,
+                    to,
+                    session: wf.claude_session_id.clone(),
+                    resume_at,
+                }),
+                None,
+            )?;
+        }
+        Ok(fx)
+    }
+
     /// Rewind the conversation to Prompt `node_id` (ADR 0009): that prompt
     /// and everything after it leave the flow, a Rewind node marks the spot,
     /// and the next session resumes the agent's transcript from just before
@@ -419,11 +497,42 @@ impl Engine {
             ));
         }
         let round = store.round(round_id)?;
-        let at = store.resume_point(workflow_id, &round.id)?.ok_or_else(|| {
-            CoreError::InvalidTransition(
-                "the agent's transcript before this message is missing".to_owned(),
-            )
-        })?;
+        // A handover (ADR 0039) is as far back as a rewind goes: the agent
+        // before it has no session here any more. Back to the first message
+        // after it, the new agent starts afresh, told the flow again.
+        let flow = store.nodes(workflow_id)?;
+        let handed = |n: &Node| matches!(n.payload, NodePayload::Handover(_));
+        if let Some(h) = flow.iter().rev().find_map(|n| match &n.payload {
+            NodePayload::Handover(h) if n.seq > node.seq => Some(h),
+            _ => None,
+        }) {
+            return Err(CoreError::InvalidTransition(format!(
+                "this message went to {}, before the conversation was handed over to {}; rewind to one after that",
+                h.from.label(),
+                h.to.label()
+            )));
+        }
+        let fresh = flow
+            .iter()
+            .rev()
+            .find(|n| handed(n) && n.seq < node.seq)
+            .is_some_and(|h| {
+                !flow.iter().any(|n| {
+                    n.seq > h.seq
+                        && n.seq < node.seq
+                        && n.branch_id.is_none()
+                        && matches!(n.payload, NodePayload::Prompt(_))
+                })
+            });
+        let at = if fresh {
+            None
+        } else {
+            Some(store.resume_point(workflow_id, &round.id)?.ok_or_else(|| {
+                CoreError::InvalidTransition(
+                    "the agent's transcript before this message is missing".to_owned(),
+                )
+            })?)
+        };
         // A move into this slot (opened from history) among what goes is kept:
         // the conversation still continues in this checkout.
         let moved = store
@@ -459,11 +568,15 @@ impl Engine {
         )?;
         store.set_section_no(workflow_id, round.section_no)?;
         store.set_workflow_error(workflow_id, None)?;
-        store.set_workflow_resume_at(workflow_id, Some(&at))?;
+        if let Some(at) = &at {
+            store.set_workflow_resume_at(workflow_id, Some(at))?;
+        } else {
+            store.forget_session(workflow_id)?;
+        }
         // Dropping exactly that one clean turn (no nudges, which are turns of
         // their own): the next session declares it, so Claude Code refuses a
         // resume that would drop anything else, such as a queued notification.
-        let one_turn = (dropped.rounds == 1 && round.nudges == 0)
+        let one_turn = (dropped.rounds == 1 && round.nudges == 0 && !fresh)
             .then_some(turn)
             .flatten();
         store.set_workflow_resume_drops(workflow_id, one_turn.as_deref())?;
@@ -656,11 +769,12 @@ impl Engine {
                     && !n.round_id.as_ref().is_some_and(|r| commands.contains(r))
             })
             .map_or(0, |i| i + 1);
-        let notes: Vec<String> = nodes[since..]
-            .iter()
-            .filter_map(|n| match &n.payload {
+        let notes: Vec<String> = (since..nodes.len())
+            .filter_map(|i| match &nodes[i].payload {
                 NodePayload::Rewind(_) => Some(crate::prompt::REWIND_NOTE.to_owned()),
                 NodePayload::Reopened(r) => Some(crate::prompt::reopen_note(r)),
+                // The new agent hears the flow so far (ADR 0039).
+                NodePayload::Handover(h) => Some(crate::prompt::handover_note(h, &nodes[..i])),
                 _ => None,
             })
             .collect();

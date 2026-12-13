@@ -117,6 +117,13 @@ slot: string, checkout: string, branch: string,
  */
 from_checkout?: string, from_branch?: string, };
 
+export type Handover = { from: Agent, to: Agent, 
+/**
+ * `from`'s session as it ended, and a rewind it had pending: a switch
+ * back before anything else happened takes them up again.
+ */
+session?: string, resume_at?: string, };
+
 export type Command = { 
 /**
  * As the user typed it: `/context`.
@@ -227,9 +234,9 @@ export type Artifact = { artifact_id: string, title: string, description?: strin
  */
 error?: string, };
 
-export type NodeKind = "origin" | "prompt" | "question" | "decision" | "summary" | "outcome" | "subagent_spawn" | "collect_results" | "artifact" | "review" | "rewind" | "reopened" | "command" | "compacted" | "refusal" | "reply" | "message";
+export type NodeKind = "origin" | "prompt" | "question" | "decision" | "summary" | "outcome" | "subagent_spawn" | "collect_results" | "artifact" | "review" | "rewind" | "reopened" | "handover" | "command" | "compacted" | "refusal" | "reply" | "message";
 
-export type NodePayload = { "kind": "origin", "payload": Origin } | { "kind": "prompt", "payload": Prompt } | { "kind": "question", "payload": Question } | { "kind": "decision", "payload": Decision } | { "kind": "summary", "payload": Summary } | { "kind": "outcome", "payload": Outcome } | { "kind": "subagent_spawn", "payload": SubagentSpawn } | { "kind": "collect_results", "payload": CollectResults } | { "kind": "artifact", "payload": Artifact } | { "kind": "review", "payload": Review } | { "kind": "rewind", "payload": Rewind } | { "kind": "reopened", "payload": Reopened } | { "kind": "command", "payload": Command } | { "kind": "compacted", "payload": Compacted } | { "kind": "refusal", "payload": Refusal } | { "kind": "reply", "payload": Reply } | { "kind": "message", "payload": SlotMessage };
+export type NodePayload = { "kind": "origin", "payload": Origin } | { "kind": "prompt", "payload": Prompt } | { "kind": "question", "payload": Question } | { "kind": "decision", "payload": Decision } | { "kind": "summary", "payload": Summary } | { "kind": "outcome", "payload": Outcome } | { "kind": "subagent_spawn", "payload": SubagentSpawn } | { "kind": "collect_results", "payload": CollectResults } | { "kind": "artifact", "payload": Artifact } | { "kind": "review", "payload": Review } | { "kind": "rewind", "payload": Rewind } | { "kind": "reopened", "payload": Reopened } | { "kind": "handover", "payload": Handover } | { "kind": "command", "payload": Command } | { "kind": "compacted", "payload": Compacted } | { "kind": "refusal", "payload": Refusal } | { "kind": "reply", "payload": Reply } | { "kind": "message", "payload": SlotMessage };
 
 export type ToolName = "record_decision" | "ask_user" | "write_summary" | "record_outcome" | "request_slot" | "present_artifact" | "present_review" | "reply" | "message_slot";
 
@@ -307,7 +314,7 @@ slot_messages: boolean,
  */
 max_subagents?: number, 
 /**
- * Which agent runs the session (ADR 0033).
+ * Which agent runs the session (ADR 0033, ADR 0038).
  */
 agent: Agent, 
 /**
@@ -316,7 +323,7 @@ agent: Agent,
  */
 pi?: PiProvider, };
 
-export type Agent = "claude" | "pi";
+export type Agent = "claude" | "pi" | "codex";
 
 export type PiProvider = { base_url: string, api: PiApi, 
 /**
@@ -408,7 +415,7 @@ slot_messages: boolean,
  */
 max_subagents?: number, 
 /**
- * Which agent runs the session (ADR 0033).
+ * Which agent runs the session (ADR 0033, ADR 0038).
  */
 agent: Agent, 
 /**

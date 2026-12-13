@@ -11,6 +11,7 @@
 //! action NewWorkflowTab 3     # … one taking a number
 //! escape                      # close the top dialog/sheet
 //! thought Title | body        # create a workflow from a thought
+//! codex_thought Title | body  # … on Codex (ADR 0038)
 //! prompt text                 # send a prompt to the selected workflow
 //! answer text                 # answer the pending question (bypasses the card)
 //! keys 2 enter                # type keystrokes into the focused element
@@ -82,7 +83,7 @@ pub fn start(cx: &mut App) {
                         window.close_sheet(cx);
                     });
                 }),
-                "thought" => cx.update(|cx| {
+                "thought" | "codex_thought" => cx.update(|cx| {
                     let (title, body) = arg.split_once('|').unwrap_or((arg, ""));
                     if let Some(state) = ui::first_repo_state(cx) {
                         let s = state.read(cx);
@@ -100,6 +101,7 @@ pub fn start(cx: &mut App) {
                                 url: None,
                             },
                             from_workflow: None,
+                            agent: (cmd == "codex_thought").then_some(berth_protocol::Agent::Codex),
                         }));
                     }
                 }),

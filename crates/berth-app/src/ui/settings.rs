@@ -19,7 +19,8 @@ use super::kit::{Btn, Size, TypeExt as _, caption, dot, icon, input_frame, radio
 use super::modal::{self, ConfirmDialog};
 use super::{Berth, EnvGlobal, RepoState};
 use crate::backend::{
-    Command, PiStatus, ProviderCheck, ProviderEdit, ProviderInfo, ToolState, ToolStatus,
+    CodexInfo, Command, DownloadStatus, ProviderCheck, ProviderEdit, ProviderInfo, ToolState,
+    ToolStatus,
 };
 use crate::keymap::Confirm;
 use crate::theme::{Appearance, MONO, Tokens, ty};
@@ -403,6 +404,72 @@ impl SettingsForm {
         self.state.read(cx).backend.send(Command::ClaudeSignIn);
     }
 
+    /// Codex's row (ADR 0038): its download, then whether it is signed in
+    /// and on what plan. Signing in (or switching) opens `codex login` in
+    /// Terminal, downloading Codex first.
+    fn codex_row(t: &Tokens, codex: &CodexInfo) -> Div {
+        let plan = codex.account.as_ref().and_then(|a| a.plan.clone());
+        let who = codex.account.as_ref().and_then(|a| a.email.clone());
+        let (color, detail, action) = match &codex.download {
+            DownloadStatus::Downloading { version, percent } => (
+                t.text3,
+                format!("Downloading Codex {version} from npm · {percent}%"),
+                None,
+            ),
+            DownloadStatus::Failed { error, .. } => (
+                t.attention,
+                format!("Couldn't download Codex: {error}"),
+                Some("Try again"),
+            ),
+            DownloadStatus::NotInstalled { version }
+                if codex.sign_in.state == ToolState::Missing =>
+            {
+                (
+                    t.text3,
+                    format!(
+                        "Codex {version} downloads from npm (about 150 MB) the first time a Codex conversation starts, or when you sign in."
+                    ),
+                    Some("Sign in…"),
+                )
+            }
+            _ => {
+                let s = &codex.sign_in;
+                let detail = match (s.state, &plan, &who) {
+                    (ToolState::Checking, ..) => "Checking…".to_owned(),
+                    (ToolState::Ok, Some(plan), Some(who)) => format!("{who} · {plan}"),
+                    (ToolState::Ok, Some(plan), None) => format!("Signed in · {plan}"),
+                    _ => s.detail.clone(),
+                };
+                // Signed in: switching is signing in again. On a provider of
+                // Codex's own config, no one is signed in.
+                let action = match s.state {
+                    ToolState::Ok if s.switchable => Some("Switch account…"),
+                    ToolState::Checking => None,
+                    _ => Some("Sign in…"),
+                };
+                (state_color(t, s), detail, action)
+            }
+        };
+        row(t, false)
+            .child(dot(8., color))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().medium().child("Codex"))
+                    .child(div().ty(ty::META).text_color(t.text2).child(detail)),
+            )
+            .children(action.map(|label| {
+                Btn::new("tool-codex")
+                    .size(Size::S26)
+                    .label(label)
+                    .on_click(|_, _, cx| super::sign_in::codex_sign_in(cx))
+            }))
+    }
+
     fn confirm_sign_out(
         &mut self,
         tool: &'static str,
@@ -482,7 +549,9 @@ impl SettingsForm {
         };
         let note = match (p.is_openai(), p.agent) {
             (false, _) => "Claude's models, on the account Claude Code signs in with.",
-            (true, Agent::Claude) => {
+            // The provider's own choice is Claude Code or Pi; Codex runs on
+            // its own sign-in (ADR 0038).
+            (true, Agent::Claude | Agent::Codex) => {
                 "Claude Code still runs every agent on this Mac, on this API's models."
             }
             (true, Agent::Pi) => "New conversations on this Mac run on Pi, with this API's models.",
@@ -677,30 +746,26 @@ impl SettingsForm {
             ))
         };
         let (pi_color, pi_note) = match &info.pi {
-            PiStatus::Workspace => (
+            DownloadStatus::Workspace => (
                 t.text3,
                 "Pi from the workspace (a development build).".to_owned(),
             ),
-            PiStatus::NotInstalled { version } => (
+            DownloadStatus::NotInstalled { version } => (
                 t.text3,
                 format!("Pi {version} downloads from npm the first time an agent needs it."),
             ),
-            PiStatus::Downloading {
-                version,
-                done,
-                total,
-            } => (
+            DownloadStatus::Downloading { version, percent } => (
                 t.text3,
-                format!("Downloading Pi {version} from npm · {done} of {total} packages"),
+                format!("Downloading Pi {version} from npm · {percent}%"),
             ),
-            PiStatus::Ready { version } => (t.text3, format!("Pi {version}, installed.")),
-            PiStatus::Failed { error, .. } => (
+            DownloadStatus::Ready { version } => (t.text3, format!("Pi {version}, installed.")),
+            DownloadStatus::Failed { error, .. } => (
                 t.attention,
                 format!("Couldn't download Pi: {error}. Berth tries again when an agent starts."),
             ),
         };
         let agent_note = match p.agent {
-            Agent::Claude => "Claude Code, with Berth speaking this API for it.",
+            Agent::Claude | Agent::Codex => "Claude Code, with Berth speaking this API for it.",
             Agent::Pi => {
                 "Pi, which speaks this API itself. A conversation keeps the agent it started on."
             }
@@ -1140,8 +1205,10 @@ impl Render for SettingsForm {
         let connectors = state.connectors.clone();
         let backend = state.backend.clone();
 
+        let codex = cx.global::<Berth>().codex.clone();
         let connections = group(&t)
             .child(self.tool_row(&t, "Claude Code", "claude", &env.claude, false, cx))
+            .child(Self::codex_row(&t, &codex))
             .child(self.tool_row(&t, "Node.js", "node", &env.node, false, cx))
             .child(self.tool_row(&t, "GitHub CLI", "gh", &env.gh, false, cx))
             .child(self.tool_row(&t, "Docker", "docker", &env.docker, true, cx));
@@ -1414,6 +1481,27 @@ impl Render for SettingsForm {
             };
         // What agents may do beyond their slot (ADR 0032).
         let limits = cx.global::<super::Berth>().limits;
+        // The agent New workflow starts on (ADR 0038): Claude Code (Pi, as
+        // Model provider has it) or Codex.
+        let first = cx.global::<Berth>().provider.provider.new_agent(true);
+        let default_agent = [(first, Agent::Claude), (Agent::Codex, Agent::Codex)]
+            .into_iter()
+            .fold(segments(&t), |row, (shown, agent)| {
+                row.child(
+                    segment(
+                        &t,
+                        SharedString::from(format!("default-agent-{}", agent.as_str())),
+                        shown.label(),
+                        codex.default == (agent == Agent::Codex),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state
+                            .read(cx)
+                            .backend
+                            .send(Command::SetDefaultAgent(agent));
+                    })),
+                )
+            });
         let messages = MessagePolicy::ALL.into_iter().fold(segments(&t), |row, p| {
             row.child(
                 segment(
@@ -1499,6 +1587,12 @@ impl Render for SettingsForm {
                             })
                             .child(div().ty(ty::META).text_color(t.text3).child("For slots without their own (⌘⇧M sets a slot's model and effort). Takes effect when a session starts.")),
                     )
+                    .child(choice_section(
+                        &t,
+                        "New workflows start on",
+                        default_agent,
+                        "New workflow can pick the other; a slot's agent changes in Agent, model and effort (⌘⇧M), which hands its conversation over. Codex runs in slots on this Mac, signed in with ChatGPT or an API key.",
+                    ))
                     .child(choice_section(&t, "Messages between slots", messages, limits.messages.explain()))
                     .child(
                         choice_section(&t, "Subagents at once", subagents, policy::explain_max_subagents(limits.max_subagents))

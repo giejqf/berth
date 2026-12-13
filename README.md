@@ -22,8 +22,8 @@
 ![Berth's window: slots in the rail, an agent's decisions and section summaries in the flow, and the section's diff with review comments](docs/images/berth.png)
 
 Berth is a macOS app for agentic coding where you never touch code. You talk to
-Claude Code, follow its decisions in an event flow, answer its questions, review
-read-only diffs, and ship a PR. Every workflow runs in a **slot**: a worktree, a
+Claude Code or Codex, follow its decisions in an event flow, answer its questions,
+review read-only diffs, and ship a PR. Every workflow runs in a **slot**: a worktree, a
 container, a VM, or anything a `slot.sh` script can produce.
 
 ## How it works
@@ -40,6 +40,8 @@ container, a VM, or anything a `slot.sh` script can produce.
   the agent picks up with your next prompt. Berth never shows you an editor.
 - **Agents work together.** One agent can ask for a new slot or tell another
   slot's agent what it needs; follow-ups become slots of their own.
+- **Claude Code or Codex**, picked for each workflow: both work in the same flow,
+  slots and review, each signed in its own way.
 - **Yours to shape**: slot types are scripts, connectors are a CLI and a skill,
   and agents can run on an OpenAI-compatible API through Berth's proxy.
 
@@ -50,6 +52,7 @@ Download the disk image for your Mac from
 `x86_64` for Intel), open it, and drag Berth into Applications. Berth is signed
 and notarized by Apple. On first launch it downloads the Claude Agent SDK and
 Claude Code (about 120 MB) from npm: they are Anthropic's, and not part of Berth.
+Codex (about 150 MB, OpenAI's) downloads the first time you pick it.
 From 0.4.4 on, Berth tells you when a newer release is out, shows what it changed,
 and downloads its disk image for you (Settings › Updates turns the reminder off).
 
@@ -59,6 +62,7 @@ You need:
   Berth's agents
 - a Claude account, the Anthropic Console or a cloud platform for Claude Code
   (Berth opens Claude Code's own sign-in), or an `ANTHROPIC_API_KEY`
+- for Codex, a ChatGPT plan or an OpenAI API key (Berth opens `codex login`)
 - the [GitHub CLI](https://cli.github.com), signed in (`gh auth login`), for
   issues, pull requests and comments
 

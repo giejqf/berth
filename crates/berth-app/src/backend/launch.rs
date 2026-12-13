@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 
 use super::agent_sdk::Install;
-use super::pi_install::PiInstall;
+use super::npm_install::{Bundle, NpmInstall};
 
 /// The oldest Node.js the sidecar runs on (AGENTS.md §4).
 pub const NODE_MIN_MAJOR: u32 = 22;
@@ -27,7 +27,9 @@ pub struct SidecarLaunch {
     pub install: Option<Install>,
     /// Pi as Berth.app installs it on first use (ADR 0033); `None` run from
     /// the workspace, where the sidecar has its own.
-    pub pi: Option<PiInstall>,
+    pub pi: Option<NpmInstall>,
+    /// Codex, the same way (ADR 0038).
+    pub codex: Option<NpmInstall>,
 }
 
 impl SidecarLaunch {
@@ -47,10 +49,14 @@ impl SidecarLaunch {
         let install = resources
             .as_ref()
             .and_then(|d| Install::read(d, &support.join("sidecar")));
-        let pi = resources
-            .as_ref()
-            .filter(|_| install.is_some())
-            .and_then(|d| PiInstall::read(d, &support.join("pi")));
+        let downloaded = |bundle: Bundle| {
+            resources
+                .as_ref()
+                .filter(|_| install.is_some())
+                .and_then(|d| NpmInstall::read(bundle, d, &support.join(bundle.folder())))
+        };
+        let pi = downloaded(Bundle::Pi);
+        let codex = downloaded(Bundle::Codex);
         let bundled = install.as_ref().map(|i| i.bundle_dir.clone());
         let dist = workspace.join("dist");
         let bundle_dir = bundled.clone().unwrap_or_else(|| dist.clone());
@@ -65,6 +71,7 @@ impl SidecarLaunch {
                     node: false,
                     install,
                     pi,
+                    codex,
                 };
             }
         }
@@ -76,6 +83,7 @@ impl SidecarLaunch {
                 node: true,
                 install,
                 pi,
+                codex,
             };
         }
         let tsx = workspace.join("node_modules/.bin/tsx");
@@ -87,11 +95,13 @@ impl SidecarLaunch {
                 node: false,
                 install: None,
                 pi: None,
+                codex: None,
             };
         }
-        // The built sidecar (`BERTH_SIDECAR_DIST`) gets Pi as Berth.app does:
-        // downloaded by its `pi.json` (ADR 0033).
-        let pi = PiInstall::read(&dist, &support.join("pi"));
+        // The built sidecar (`BERTH_SIDECAR_DIST`) gets Pi and Codex as
+        // Berth.app does: downloaded by `pi.json` and `codex.json`.
+        let pi = NpmInstall::read(Bundle::Pi, &dist, &support.join(Bundle::Pi.folder()));
+        let codex = NpmInstall::read(Bundle::Codex, &dist, &support.join(Bundle::Codex.folder()));
         Self {
             program: node,
             args: vec![path_str(&dist.join("sidecar.mjs"))],
@@ -99,6 +109,7 @@ impl SidecarLaunch {
             node: true,
             install: None,
             pi,
+            codex,
         }
     }
 
@@ -130,6 +141,11 @@ impl SidecarLaunch {
             "BERTH_PI_AGENT_DIR",
             berth_core::paths::app_support_dir().join("pi-agent"),
         );
+        // Codex's binary (ADR 0038); without one the sidecar runs the
+        // workspace's.
+        if let Some(codex) = &self.codex {
+            cmd.env("BERTH_CODEX_PATH", codex.entry());
+        }
         Ok(cmd)
     }
 

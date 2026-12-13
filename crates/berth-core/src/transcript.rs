@@ -109,6 +109,8 @@ pub struct Context<'a> {
     pub cwd: Option<&'a str>,
     /// The events are a subagent's (its prompt came from the main agent).
     pub subagent: bool,
+    /// The agent that wrote them: its text says who (ADR 0033, ADR 0038).
+    pub agent: berth_protocol::Agent,
 }
 
 /// Render raw events in order. Unknown shapes are skipped, never fatal.
@@ -118,6 +120,10 @@ pub fn render(events: &[RawEventRow], cx: Context<'_>) -> Vec<TranscriptEntry> {
         out: Vec::new(),
         cwd: cx.cwd.map(|c| c.trim_end_matches('/').to_owned()),
         subagent: cx.subagent,
+        agent: match cx.agent {
+            berth_protocol::Agent::Claude => "Claude",
+            agent => agent.label(),
+        },
         pending: Vec::new(),
     };
     for e in events {
@@ -139,6 +145,8 @@ struct Renderer {
     out: Vec<TranscriptEntry>,
     cwd: Option<String>,
     subagent: bool,
+    /// Who the main agent's text is from: "Claude", "Pi", "Codex".
+    agent: &'static str,
     /// Tool calls waiting for their result: (tool_use_id, index in `out`).
     pending: Vec<(String, usize)>,
 }
@@ -216,7 +224,11 @@ impl Renderer {
                 Some("text") => {
                     let text = b.get("text").and_then(Value::as_str).unwrap_or_default();
                     if !text.trim().is_empty() {
-                        let who = if self.subagent { "Subagent" } else { "Claude" };
+                        let who = if self.subagent {
+                            "Subagent"
+                        } else {
+                            self.agent
+                        };
                         self.out.push(
                             TranscriptEntry::new(EntryKind::AssistantText, who, at)
                                 .body(text.trim(), BodyStyle::Prose),
@@ -734,6 +746,46 @@ mod tests {
     }
 
     #[test]
+    fn codexs_steps_read_as_claude_codes_do_and_its_text_is_codexs() {
+        // As the sidecar sends a Codex turn (ADR 0038): a command, an edit
+        // from its diff, a berth tool, and its text.
+        let events = [
+            row(
+                "assistant",
+                r#"{"message":{"content":[
+                    {"type":"tool_use","id":"c","name":"Bash","input":{"command":"npm test"}},
+                    {"type":"tool_use","id":"f:0","name":"Edit","input":{"file_path":"/r/co/src/a.ts","old_string":"a","new_string":"b"}}
+                ]},"uuid":"turn-1"}"#,
+                0,
+            ),
+            row(
+                "assistant",
+                r#"{"message":{"content":[{"type":"text","text":"Done."}]},"uuid":"turn-1"}"#,
+                0,
+            ),
+        ];
+        let t = render(
+            &events,
+            Context {
+                cwd: Some("/r/co"),
+                agent: berth_protocol::Agent::Codex,
+                ..Context::default()
+            },
+        );
+        assert_eq!(
+            (t[0].title.as_str(), t[0].summary.as_str()),
+            ("Bash", "npm test")
+        );
+        assert_eq!(
+            (t[1].title.as_str(), t[1].summary.as_str()),
+            ("Edit", "src/a.ts")
+        );
+        assert_eq!(t[2].title, "Codex");
+        let claude = render(&events[1..], Context::default());
+        assert_eq!(claude[0].title, "Claude");
+    }
+
+    #[test]
     fn paths_are_relative_and_reminders_dropped() {
         let events = [
             row(
@@ -794,6 +846,7 @@ mod tests {
             Context {
                 cwd: None,
                 subagent: true,
+                ..Context::default()
             },
         );
         assert_eq!(t[0].kind, EntryKind::ToolResult);

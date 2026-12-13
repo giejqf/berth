@@ -15,6 +15,7 @@ use berth_sidecar_client::{Sidecar, SidecarEvent};
 use berth_slot::Placement;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use super::npm_install::Bundle;
 use super::{AgentFix, Shared, ToastLevel, UiEvent, lock};
 
 pub(crate) struct Session {
@@ -58,13 +59,21 @@ impl Shared {
         // or is Pi there (ADR 0033).
         let host = slot.placement != Placement::Inside.as_str();
         let provider = self.provider();
-        // A conversation keeps the agent it started on.
-        let agent = if wf.claude_session_id.is_some() {
-            self.core().store.workflow_agent(&wf.id)?
+        // A conversation keeps the agent it started on; one New workflow
+        // started on Codex has it from the start (ADR 0038).
+        let stored = self.core().store.workflow_agent(&wf.id)?;
+        let agent = if wf.claude_session_id.is_some() || stored == Agent::Codex {
+            stored
         } else {
             provider.new_agent(host)
         };
         let pi = agent == Agent::Pi;
+        let codex = agent == Agent::Codex;
+        if codex && !host {
+            return Err(anyhow!(
+                "This conversation runs on Codex, which runs only for slots on this Mac. Start a new workflow here."
+            ));
+        }
         if pi && !host {
             return Err(anyhow!(
                 "This conversation ran on Pi, which runs only for slots on this Mac. Start a new workflow here."
@@ -75,14 +84,33 @@ impl Shared {
                 "This conversation ran on Pi, which needs the OpenAI-compatible API. Switch Settings › Model provider back to it, or start a new workflow."
             ));
         }
-        let through_proxy = host && provider.is_openai() && !pi;
-        let model = self.session_model(&provider, slot.model.as_deref(), through_proxy || pi)?;
+        let through_proxy = host && provider.is_openai() && !pi && !codex;
+        // Codex's model and effort are the slot's own for it (ADR 0038).
+        let (model, effort) = if codex {
+            (slot.codex_model.clone(), slot.codex_effort)
+        } else {
+            (
+                self.session_model(&provider, slot.model.as_deref(), through_proxy || pi)?,
+                slot.effort,
+            )
+        };
         if !wf.state.is_open() {
             return Err(anyhow!("this workflow is closed"));
         }
+        // Codex first downloads, so that it can say whether it is signed in.
+        if codex {
+            self.npm_installed(Bundle::Codex).await?;
+        }
         // Up front, not as an authentication error from the first request.
         // An `inside` slot signs its own agent in (§6.1).
-        if host && let Some((why, fix)) = self.agents_unavailable().await {
+        let unavailable = if !host {
+            None
+        } else if codex {
+            self.codex_unavailable().await
+        } else {
+            self.agents_unavailable().await
+        };
+        if let Some((why, fix)) = unavailable {
             return Err(match fix {
                 AgentFix::SignIn => anyhow!(
                     "{why} Sign in from Settings › Claude Code, then send your message again."
@@ -93,13 +121,16 @@ impl Shared {
                 AgentFix::SetUpProvider => anyhow!(
                     "{why} Set it up in Settings › Model provider, then send your message again."
                 ),
+                AgentFix::CodexSignIn => {
+                    anyhow!("{why} Sign in from Settings › Codex, then send your message again.")
+                }
             });
         }
         // Berth.app's first agent waits for the SDK and Claude Code to
-        // download; Pi's, for the SDK (the sidecar loads it) and Pi.
-        self.agent_installed(host && !pi).await?;
+        // download; Pi's and Codex's, for the SDK (the sidecar loads it).
+        self.agent_installed(host && !pi && !codex).await?;
         if pi {
-            self.pi_installed().await?;
+            self.npm_installed(Bundle::Pi).await?;
         }
         let checkout = slot
             .checkout_path
@@ -213,7 +244,7 @@ impl Shared {
                 })
                 .collect(),
             model,
-            effort: slot.effort,
+            effort,
             // What the rail shows; Claude Code's history shows it too (ADR 0016).
             title: Some(
                 slot.custom_name
@@ -271,7 +302,10 @@ impl Shared {
             lock(&self.via_proxy).insert(wf.id.clone(), started);
         }
         lock(&self.session_limits).insert(wf.id.clone(), limits);
-        tokio::spawn(self.clone().pump(wf.id.clone(), session.clone(), events));
+        tokio::spawn(
+            self.clone()
+                .pump(wf.id.clone(), agent, session.clone(), events),
+        );
         Ok(session)
     }
 
@@ -653,6 +687,7 @@ impl Shared {
     async fn pump(
         self: Arc<Self>,
         workflow_id: String,
+        agent: Agent,
         session: Arc<Session>,
         mut events: UnboundedReceiver<SidecarEvent>,
     ) {
@@ -673,6 +708,18 @@ impl Shared {
                         | berth_protocol::SidecarToApp::SessionQuota(_)
                         | berth_protocol::SidecarToApp::SessionAccount(_)
                             if lock(&self.via_proxy).contains_key(&workflow_id) => {}
+                        // Codex's are its own, kept apart from Claude Code's (ADR 0038).
+                        berth_protocol::SidecarToApp::SessionModels(m) if agent == Agent::Codex => {
+                            self.remember_codex_models(&m.models);
+                        }
+                        berth_protocol::SidecarToApp::SessionQuota(q) if agent == Agent::Codex => {
+                            self.remember_codex_quota(q);
+                        }
+                        berth_protocol::SidecarToApp::SessionAccount(a)
+                            if agent == Agent::Codex =>
+                        {
+                            self.remember_codex_account(&a.account);
+                        }
                         berth_protocol::SidecarToApp::SessionModels(m) => {
                             self.remember_models(&m.models);
                         }
@@ -923,13 +970,22 @@ impl Shared {
 
     /// Save a slot's model and effort; its live session, if any, switches from
     /// the agent's next request on (mid-round too).
-    pub(super) fn set_slot_agent(
+    pub(super) async fn set_slot_agent(
         self: &Arc<Self>,
         slot_id: &str,
+        agent: Agent,
         model: Option<String>,
         effort: Option<berth_protocol::Effort>,
     ) -> Result<()> {
         let model = model.filter(|m| !m.trim().is_empty());
+        // The slot's conversation goes on with the agent picked (ADR 0039).
+        let latest = self.core().store.workflows_for_slot(slot_id)?.pop();
+        if let Some(wf) = latest {
+            self.hand_over(&wf.id, agent).await?;
+        }
+        if agent == Agent::Codex {
+            return self.set_slot_codex(slot_id, model, effort);
+        }
         let (slot, live) = {
             let core = self.core();
             let slot = core
@@ -947,7 +1003,10 @@ impl Shared {
         });
         if let Some((wf, session, started)) = session {
             let provider = self.provider();
-            let model = self.session_model(&provider, model.as_deref(), started.is_some())?;
+            // Pi runs on the provider's models without the proxy (ADR 0033):
+            // its model is the provider's, as at its start.
+            let pi = self.core().store.workflow_agent(&wf).ok() == Some(Agent::Pi);
+            let model = self.session_model(&provider, model.as_deref(), started.is_some() || pi)?;
             if let Some(started) = started {
                 // Through the proxy, the effort is the provider's reasoning
                 // effort (ADR 0037); a model with another window restarts
@@ -965,6 +1024,90 @@ impl Shared {
                     }
                 }
             }
+            session.send(AppToSidecar::SessionConfigure(
+                berth_protocol::SessionConfigure { model, effort },
+            ))?;
+        }
+        self.emit_slots(&slot.repo_id);
+        Ok(())
+    }
+
+    /// Hand the workflow's conversation to `picked` (ADR 0039) when it runs
+    /// on the other one: its session stops, and the next prompt starts the
+    /// new agent afresh, told the flow so far. Claude Code is what the model
+    /// provider makes of it here (Pi). Codex runs only in slots on this Mac.
+    pub(super) async fn hand_over(
+        self: &Arc<Self>,
+        workflow_id: &str,
+        picked: Agent,
+    ) -> Result<()> {
+        let (wf, slot, from) = {
+            let core = self.core();
+            let wf = core.store.workflow(workflow_id)?;
+            let slot = core.store.slot(&wf.slot_id)?;
+            let from = core.store.workflow_agent(workflow_id)?;
+            (wf, slot, from)
+        };
+        if (from == Agent::Codex) == (picked == Agent::Codex) {
+            return Ok(());
+        }
+        let host = slot.placement != Placement::Inside.as_str();
+        if picked == Agent::Codex && !host {
+            return Err(anyhow!("Codex runs only in slots on this Mac."));
+        }
+        if wf.state.is_busy() {
+            return Err(anyhow!(
+                "The agent is working; interrupt it before handing the conversation over."
+            ));
+        }
+        if wf.state == WorkflowState::AwaitingAnswer {
+            return Err(anyhow!(
+                "The agent waits on your answer; answer it before handing the conversation over."
+            ));
+        }
+        let to = if picked == Agent::Codex {
+            Agent::Codex
+        } else {
+            self.provider().new_agent(host)
+        };
+        // Its sidecar goes first, so nothing it still sends lands after.
+        if let Some(s) = self.take_session(workflow_id) {
+            s.shutdown().await;
+        }
+        let fx = {
+            let mut core = self.core();
+            let super::Core { store, engine } = &mut *core;
+            engine.hand_over(store, workflow_id, to)?
+        };
+        self.run_effects(workflow_id, fx);
+        if to == Agent::Codex {
+            self.install_soon(Bundle::Codex);
+        }
+        self.emit_workflow(workflow_id);
+        Ok(())
+    }
+
+    /// A slot's Codex model and effort (ADR 0038); its live Codex session
+    /// takes them from its next turn.
+    fn set_slot_codex(
+        self: &Arc<Self>,
+        slot_id: &str,
+        model: Option<String>,
+        effort: Option<berth_protocol::Effort>,
+    ) -> Result<()> {
+        let (slot, live) = {
+            let core = self.core();
+            let slot = core
+                .store
+                .set_slot_codex(slot_id, model.as_deref(), effort)?;
+            let live = core
+                .store
+                .active_workflow(slot_id)?
+                .map(|w| w.id)
+                .filter(|wf| core.store.workflow_agent(wf).ok() == Some(Agent::Codex));
+            (slot, live)
+        };
+        if let Some(session) = live.and_then(|wf| lock(&self.sessions).get(&wf).cloned()) {
             session.send(AppToSidecar::SessionConfigure(
                 berth_protocol::SessionConfigure { model, effort },
             ))?;
