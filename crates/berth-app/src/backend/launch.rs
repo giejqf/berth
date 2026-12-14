@@ -151,10 +151,10 @@ impl SidecarLaunch {
 
     /// `node <bundle>/sidecar.mjs` as run inside a slot (`inside` placement).
     #[must_use]
-    pub fn inside_args(&self) -> (String, Vec<String>) {
+    pub fn inside_args(bundle: &Path) -> (String, Vec<String>) {
         (
             "node".to_owned(),
-            vec![path_str(&self.bundle_dir.join("sidecar.mjs"))],
+            vec![path_str(&bundle.join("sidecar.mjs"))],
         )
     }
 }

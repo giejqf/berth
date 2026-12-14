@@ -57,7 +57,9 @@ cmd_create() {
     [ ! -e "$checkout" ] || die "$checkout exists but is not a git checkout"
 
     # Forget worktrees whose directories were deleted behind git's back.
-    git -C "$BERTH_REPO" worktree prune
+    if [ "${BERTH_SKIP_PRUNE:-}" != 1 ]; then
+        git -C "$BERTH_REPO" worktree prune
+    fi
     if git -C "$BERTH_REPO" show-ref --verify --quiet "refs/heads/$BERTH_BRANCH"; then
         git -C "$BERTH_REPO" worktree add --quiet "$checkout" "$BERTH_BRANCH" >&2
     else

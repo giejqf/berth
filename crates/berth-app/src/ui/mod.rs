@@ -29,6 +29,7 @@ mod sign_in;
 mod slot_links;
 mod slot_rail;
 mod slot_swipe;
+mod ssh;
 mod syntax;
 mod tasks;
 mod terminal;
@@ -84,6 +85,7 @@ pub struct Berth {
     /// Each repo's windows, in the order they opened.
     repos: HashMap<String, Vec<RepoWindowRef>>,
     welcome: Option<WindowHandle<Root>>,
+    ssh: Option<(WindowHandle<Root>, WeakEntity<ssh::Connection>)>,
     /// The models the agent can run on, as the SDK last reported them.
     pub models: Vec<berth_protocol::ModelChoice>,
     /// The plan's limits, as a session last reported them (ADR 0014).
@@ -125,6 +127,7 @@ pub fn init(backend: BackendHandle, events: UnboundedReceiver<UiEvent>, cx: &mut
         backend,
         repos: HashMap::new(),
         welcome: None,
+        ssh: None,
         models: Vec::new(),
         quota: None,
         account: None,
@@ -144,6 +147,18 @@ pub fn init(backend: BackendHandle, events: UnboundedReceiver<UiEvent>, cx: &mut
         }
     })
     .detach();
+}
+
+#[cfg(feature = "devtools")]
+pub fn ssh_window(cx: &App) -> Option<WindowHandle<Root>> {
+    cx.global::<Berth>()
+        .ssh
+        .as_ref()
+        .and_then(|(handle, view)| view.upgrade().map(|_| *handle))
+}
+
+pub fn prompt_open_ssh(cx: &mut App) {
+    ssh::show(None, None, cx);
 }
 
 /// Ask the user for a folder and open it as a repo.
@@ -332,12 +347,18 @@ fn route(event: UiEvent, cx: &mut App) {
             cx.global_mut::<Berth>().update_checks = automatic;
             cx.refresh_windows();
         }
+        UiEvent::SshOpening { path } => ssh::show(Some(path), None, cx),
         UiEvent::RepoOpened(snapshot) => {
+            let remote = crate::backend::is_ssh(&snapshot.repo.path);
             let repo_id = snapshot.repo.id.clone();
             // Open already: its windows take the fresh snapshot, the front one
             // comes forward.
             let open = windows::of_repo(&repo_id, cx);
             if let Some(front) = open.first() {
+                if remote {
+                    ssh::close(cx);
+                    close_welcome(cx);
+                }
                 let handle = front.handle;
                 for state in repo_states(&repo_id, cx) {
                     let snapshot = (*snapshot).clone();
@@ -358,10 +379,15 @@ fn route(event: UiEvent, cx: &mut App) {
                 });
                 open_repo_window((*snapshot).clone(), window_id, placement, Vec::new(), cx);
             }
+            if remote {
+                ssh::close(cx);
+            }
             if !gh.logged_in
                 && let Some(state) = repo(&repo_id, cx)
             {
-                let message = if gh.installed {
+                let message = if remote {
+                    "For GitHub features, install gh and run gh auth login on the SSH host, then reopen the repository."
+                } else if gh.installed {
                     "GitHub is not connected. Run gh auth login in a terminal, then reopen the repository."
                 } else {
                     "GitHub CLI not found. Install it (brew install gh) and run gh auth login."
@@ -393,7 +419,11 @@ fn route(event: UiEvent, cx: &mut App) {
             }
         }
         UiEvent::RepoFailed { path, message } => {
-            tracing::warn!(path = %path.display(), %message, "open repo failed");
+            if crate::backend::is_ssh(&path) {
+                ssh::show(Some(path), Some(message), cx);
+            } else {
+                tracing::warn!(path = %path.display(), %message, "open repo failed");
+            }
         }
         UiEvent::Toast {
             repo_id,

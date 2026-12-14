@@ -15,6 +15,7 @@ mod provider;
 mod review;
 mod session;
 mod slots;
+mod ssh;
 mod terminal;
 mod trust;
 pub mod types;
@@ -35,6 +36,7 @@ use tokio::sync::mpsc;
 pub use files::stage_pasted_image;
 pub use launch::{SidecarLaunch, find_node, which};
 use session::Session;
+pub(crate) use ssh::is_ssh;
 pub use types::*;
 
 /// Cheap, cloneable handle the UI uses to send commands.
@@ -294,7 +296,7 @@ impl Shared {
                     .store
                     .setting("last_repo")?
                     .map(std::path::PathBuf::from);
-                match last.filter(|p| p.exists()) {
+                match last.filter(|p| is_ssh(p) || p.exists()) {
                     Some(path) => self.open_repo(&path).await,
                     None => {
                         self.emit(UiEvent::ShowWelcome {
@@ -924,6 +926,9 @@ impl Shared {
             return Ok(t.clone());
         }
         let repo = self.core().store.repo(&slot.repo_id)?;
+        if is_ssh(&repo.path) {
+            return ssh::slot_type();
+        }
         berth_slot::discover_slot_types(&berth_slot::global_slots_dir(), &repo.path)
             .types
             .into_iter()
@@ -978,7 +983,7 @@ impl Shared {
             .and_then(|s| serde_json::from_str::<Vec<std::path::PathBuf>>(&s).ok())
             .unwrap_or_default()
             .into_iter()
-            .filter(|p| p.exists())
+            .filter(|p| is_ssh(p) || p.exists())
             .collect()
     }
 

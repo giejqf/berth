@@ -47,7 +47,7 @@ If a design decision is not here, it has not been made. Record new decisions her
 8. **License: MIT.** Dependencies must be MIT/Apache-2.0/BSD-compatible. The Claude
    Agent SDK and Claude Code are Anthropic's and not open source: Berth.app never
    ships them; it downloads the exact version it was built against from npm on
-   the user's Mac (ADR 0029).
+   the user's Mac (ADR 0029), or on the SSH host for a remote workspace (ADR 0040).
 
 ---
 
@@ -55,7 +55,7 @@ If a design decision is not here, it has not been made. Record new decisions her
 
 | Term | Meaning |
 |---|---|
-| **Repo** | A local git repository. One repo per app window. |
+| **Repo** | A local Git repository or one opened over SSH (ADR 0040). One repo per app window. |
 | **Slot** | An environment where one agent session edits and runs tests. Defined entirely by a user script (§6). Always contains a git checkout. May be a worktree, a container, a VM, or anything the script produces. Numbered within its repo (`slots.number`): the lowest number no other live slot holds, kept for its life; the rail shows it, ⌘1–9 go to it, agents address it ("slot 2"). |
 | **Workflow** | One unit of work from Origin to Outcome, bound to exactly one slot. A slot hosts at most one open workflow at a time; once it closes (or is closed to make room), the next one can start in the same slot, its checkout kept as is (§6.3). |
 | **Round** | One agent turn: from a user prompt (or nudge) until the SDK emits `result`. Every round ends with exactly one terminal tool call (§5.3). |
@@ -170,7 +170,7 @@ berth/
 │   ├── src/protocol.ts          GENERATED from berth-protocol via ts-rs; do not edit
 │   └── test/                    vitest; SDK mocked; Pi against a scripted API (pi.test.ts);
 │                                e2e.test.ts behind BERTH_E2E=1
-├── slots/examples/              reference slot scripts: worktree, docker, vm
+├── slots/examples/              reference slot scripts: worktree, docker, vm, ssh
 ├── connectors/                  built-in connectors: linear, posthog (bin/ fetched, §8.2)
 └── docs/                        design notes; ADRs go in docs/adr/; images/ for the README
 ```
@@ -500,10 +500,10 @@ agent_placement = "host"   # "host" | "inside"
 
 ### 6.2 `slot.sh` contract
 
-All subcommands receive env: `BERTH_REPO` (host repo path), `BERTH_SLOT_ID`,
+All subcommands receive env: `BERTH_REPO` (host repo path or SSH address, §6.4), `BERTH_SLOT_ID`,
 `BERTH_SLOT_STATE` (private writable dir for this slot), `BERTH_BASE_REF`,
 `BERTH_BRANCH` (branch to create/check out), `BERTH_SIDECAR_BUNDLE`, plus every
-connector secret as env (§8.3) and `BERTH_FORWARD_ENV` (space-separated names of
+connector secret as env for local repositories (§8.3) and `BERTH_FORWARD_ENV` (space-separated names of
 those secrets, so a script can forward them without putting values on a command line).
 The app always runs the script with cwd = the slot type's directory; `create`,
 `destroy`, and `status` time out after 10 minutes (the process group is killed).
@@ -542,7 +542,8 @@ app needs on a checkout (snapshots, diffs, its current branch) go through
 `slot.sh exec -- git …`, so they work identically for both placements (ADR 0012).
 
 Reference implementations in `slots/examples/`: `worktree` (git worktree, host),
-`docker` (container, inside), `vm` (Lima VM + docker gates, host).
+`docker` (container, inside), `vm` (Lima VM + docker gates, host), and
+`ssh` (remote worktree, inside, §6.4).
 
 ### 6.3 Slot lifecycle in the app
 
@@ -584,6 +585,25 @@ session resumes lazily on the next Prompt or answer. A rewind (§11) sets it bac
 workflow its slot still shows (nothing came after it there): it goes on in that slot,
 a new section starts from the checkout as it is, and the agent resumes the same
 session, so the conversation carries on (`Engine::continue_closed`).
+
+### 6.4 SSH workspaces (ADR 0040)
+
+Welcome and File › Open over SSH (⌥⌘O) open an existing Git working tree at
+`ssh://[user@]host[:port]/absolute/path`. The canonical address (same SSH
+authority, remote Git root) identifies the repo in SQLite, recents and argv[1].
+The app stays macOS-only. Only the bundled `ssh` type runs for this repository.
+The app never discovers remote slot scripts or forwards connector secrets.
+
+`slots/examples/ssh/slot.sh open` uses the Mac's OpenSSH in batch mode with
+strict host key checking. It installs a versioned helper under `~/.berth` on
+the SSH host (Linux glibc x86_64 or arm64). `sidecar/build.mjs` generates
+`ssh-runtime` with the helper digest and pinned SHA-512s for Node, the SDK and
+Claude Code. Only the helper downloads those remote packages. The script maps
+the app's sidecar command to the installed bundle. SSH carries the existing
+stdio protocol, file streams, Git commands and terminal PTYs. With no slot id
+the helper runs repo queries in the remote root. Each slot gets its own Git
+worktree. Claude Code and gh use remote authentication. History lists Berth
+workflows, and an SSH session never replaces the Mac's account or quota.
 
 ---
 

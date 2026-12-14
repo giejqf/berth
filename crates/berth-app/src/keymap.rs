@@ -11,6 +11,7 @@ actions!(
     [
         // global
         OpenRepository,
+        OpenSsh,
         NewWorkflow,
         FollowUpFromOutcome,
         NewWorkflowHere,
@@ -562,6 +563,7 @@ pub fn palette_actions() -> Vec<(&'static str, &'static str, Box<dyn Action>)> {
             Box::new(FollowUpFromOutcome),
         ),
         ("Open repository…", "⌘O", Box::new(OpenRepository)),
+        ("Open over SSH…", "⌥⌘O", Box::new(OpenSsh)),
         ("Settings", "⌘,", Box::new(OpenSettings)),
         ("Check for updates…", "", Box::new(CheckForUpdates)),
         ("About Berth", "", Box::new(About)),
@@ -650,6 +652,7 @@ pub fn palette_actions() -> Vec<(&'static str, &'static str, Box<dyn Action>)> {
 pub fn bindings() -> Vec<KeyBinding> {
     let mut b = vec![
         KeyBinding::new("cmd-o", OpenRepository, None),
+        KeyBinding::new("cmd-alt-o", OpenSsh, None),
         KeyBinding::new("cmd-n", NewWorkflow, None),
         KeyBinding::new("cmd-shift-n", FollowUpFromOutcome, None),
         KeyBinding::new("cmd-alt-n", NewWorkflowHere, None),

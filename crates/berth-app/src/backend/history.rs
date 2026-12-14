@@ -23,9 +23,14 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 impl Shared {
     pub(super) async fn load_history(self: &Arc<Self>, repo_id: &str) -> Result<()> {
         let repo_path = self.repo_path(repo_id)?;
-        let listed = match self.agent_installed(false).await {
-            Ok(()) => self.list_sessions(&repo_path).await,
-            Err(e) => Err(e),
+        let listed = if super::is_ssh(&repo_path) {
+            // Only Berth workflows can be reopened in inside slots.
+            Ok(Vec::new())
+        } else {
+            match self.agent_installed(false).await {
+                Ok(()) => self.list_sessions(&repo_path).await,
+                Err(e) => Err(e),
+            }
         };
         let (sessions, unlisted) = match listed {
             Ok(s) => (s, None),

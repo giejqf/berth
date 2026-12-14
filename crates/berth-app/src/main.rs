@@ -79,6 +79,7 @@ fn main() {
                 ]),
                 Menu::new("File").items([
                     MenuItem::action("Open Repository…", keymap::OpenRepository),
+                    MenuItem::action("Open over SSH…", keymap::OpenSsh),
                     MenuItem::action("New Workflow…", keymap::NewWorkflow),
                     MenuItem::action("New Workflow in This Slot…", keymap::NewWorkflowHere),
                     MenuItem::action("Open from History…", keymap::OpenHistory),
@@ -193,6 +194,7 @@ fn disable_font_smoothing() {
 
 fn register_actions(cx: &mut App) {
     cx.on_action(|_: &keymap::Quit, cx| cx.quit());
+    cx.on_action(|_: &keymap::OpenSsh, cx| ui::prompt_open_ssh(cx));
     cx.on_action(|_: &keymap::OpenRepository, cx| ui::prompt_open_repository(cx));
     cx.on_action(|_: &keymap::About, cx| ui::show_about(cx));
     cx.on_action(|_: &keymap::CheckForUpdates, cx| {

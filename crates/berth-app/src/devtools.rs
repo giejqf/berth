@@ -24,6 +24,7 @@
 //! window 1                    # later commands act on the 2nd repo window (in opening order)
 //! window update               # … on the update reminder's window (ADR 0036)
 //! window about                # … on About Berth's
+//! window ssh                  # … on Open over SSH
 //! windows                     # log every repo window: bounds and slots
 //! resize 1020 700             # resize the window (points; not below its minimum)
 //! review_width 700            # the review pane's width, as if dragged
@@ -492,6 +493,7 @@ pub fn start(cx: &mut App) {
                     let n = match arg.trim() {
                         "update" => UPDATE_WINDOW,
                         "about" => ABOUT_WINDOW,
+                        "ssh" => SSH_WINDOW,
                         n => n.parse().unwrap_or(0),
                     };
                     TARGET.store(n, Ordering::Relaxed);
@@ -784,11 +786,13 @@ static TARGET: AtomicUsize = AtomicUsize::new(0);
 /// `window update`: the update reminder's window; `window about`, About's.
 const UPDATE_WINDOW: usize = usize::MAX;
 const ABOUT_WINDOW: usize = usize::MAX - 1;
+const SSH_WINDOW: usize = usize::MAX - 2;
 
 fn target_window(cx: &App) -> Option<gpui::WindowHandle<gpui_component::Root>> {
     match TARGET.load(Ordering::Relaxed) {
         UPDATE_WINDOW => ui::update_window(cx),
         ABOUT_WINDOW => ui::about_window(cx),
+        SSH_WINDOW => ui::ssh_window(cx),
         n => ui::repo_window_at(n, cx).or_else(|| ui::first_repo_window(cx)),
     }
 }
@@ -867,6 +871,7 @@ fn with_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window, &mut App)) {
 
 fn dispatch(name: &str, cx: &mut App) {
     let action: Box<dyn gpui::Action> = match name {
+        "OpenSsh" => Box::new(keymap::OpenSsh),
         "NewWorkflow" => Box::new(keymap::NewWorkflow),
         "NewWorkflowHere" => Box::new(keymap::NewWorkflowHere),
         "ChooseModel" => Box::new(keymap::ChooseModel),

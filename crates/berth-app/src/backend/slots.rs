@@ -6,8 +6,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, anyhow};
 use berth_core::ids::{new_id, now_ms, short};
 use berth_core::{Engine, Slot, SlotState, SnapshotKind, Workflow, paths, prompt};
-use berth_gh::{Gh, ListState, ReviewCommentInput, ReviewSide};
-use berth_git::{LocalGit, SnapshotIndex};
+use berth_gh::{ListState, ReviewCommentInput, ReviewSide};
+use berth_git::SnapshotIndex;
 use berth_protocol::{
     Agent, AppToSidecar, DiffSide, NodePayload, Origin, OriginKind, SlotRequest,
     SlotRequestResolved,
@@ -44,6 +44,18 @@ const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Shared {
     pub(super) async fn open_repo(self: &Arc<Self>, path: &Path) -> Result<()> {
+        if super::is_ssh(path) {
+            self.emit(UiEvent::SshOpening {
+                path: path.to_owned(),
+            });
+            if let Err(e) = self.open_remote_repo(path).await {
+                self.emit(UiEvent::RepoFailed {
+                    path: path.to_owned(),
+                    message: format!("{e:#}"),
+                });
+            }
+            return Ok(());
+        }
         let root = match berth_git::repo_root(path).await {
             Ok(root) => root,
             Err(e) => {
@@ -58,11 +70,30 @@ impl Shared {
                 return Ok(());
             }
         };
-        let repo = self.core().store.upsert_repo(&root)?;
         self.ensure_bundled_slot_types();
         let found = berth_slot::discover_slot_types(&berth_slot::global_slots_dir(), &root);
-        let slot_types = found.types;
         let config = berth_slot::load_repo_config(&root)?;
+        self.finish_open(root, found, config).await
+    }
+
+    async fn open_remote_repo(&self, path: &Path) -> Result<()> {
+        let root = self.open_ssh(path).await?;
+        let found = berth_slot::Discovered {
+            types: vec![super::ssh::slot_type()?],
+            problems: vec![],
+        };
+        self.finish_open(root, found, berth_slot::RepoConfig::default())
+            .await
+    }
+
+    async fn finish_open(
+        &self,
+        root: PathBuf,
+        found: berth_slot::Discovered,
+        config: berth_slot::RepoConfig,
+    ) -> Result<()> {
+        let repo = self.core().store.upsert_repo(&root)?;
+        let slot_types = found.types;
         let default_slot = default_slot_type(
             &slot_types,
             repo.default_slot_type.as_deref(),
@@ -79,7 +110,7 @@ impl Shared {
             },
         );
 
-        let gh = match Gh::new(&root).auth_status().await {
+        let gh = match self.gh(&root).auth_status().await {
             Ok(s) => {
                 tracing::info!(installed = s.installed, logged_in = s.logged_in, detail = %s.detail, "gh auth status");
                 GhInfo {
@@ -165,14 +196,23 @@ impl Shared {
         let ty = self.slot_type_for(slot)?;
         self.require_trusted(&slot.repo_id, &ty)?;
         let repo = self.repo_path(&slot.repo_id)?;
+        let remote = super::is_ssh(&repo);
         let env = SlotEnv {
             repo,
             slot_id: slot.id.clone(),
             state_dir: paths::slot_state_dir(&slot.id),
             base_ref: slot.base_ref.clone(),
             branch: slot.branch.clone(),
-            sidecar_bundle: self.launch.bundle_dir.clone(),
-            extra: self.secret_env(),
+            sidecar_bundle: if remote {
+                self.ssh_bundle().to_owned()
+            } else {
+                self.launch.bundle_dir.clone()
+            },
+            extra: if remote {
+                Vec::new()
+            } else {
+                self.secret_env()
+            },
         };
         let mut script = SlotScript::new(ty, env);
         if let Some(path) = &slot.checkout_path {
@@ -284,9 +324,8 @@ impl Shared {
         let slot_id = new_id();
         // The app reads the repo to choose the branch and its base; making
         // the checkout, fetching that base included, is the slot script's job.
-        let git = LocalGit::new(&repo_path);
         let (branch, base_ref) = if origin.kind == OriginKind::GhPr {
-            let pr = Gh::new(&repo_path).pr(&origin.r#ref).await?;
+            let pr = self.gh(&repo_path).pr(&origin.r#ref).await?;
             (
                 pr.head_ref_name.clone(),
                 format!("origin/{}", pr.head_ref_name),
@@ -294,7 +333,7 @@ impl Shared {
         } else {
             (
                 prompt::branch_name(&origin.title, &slot_id),
-                berth_git::default_base_ref(&git).await?,
+                self.base_ref(&repo_path, ty.clone()).await?,
             )
         };
         let mut slot = Slot {
@@ -456,11 +495,12 @@ impl Shared {
         let script = self.slot_script(&slot)?;
         std::fs::create_dir_all(paths::slot_state_dir(&slot.id))?;
         // An `inside` slot's script may copy the sidecar bundle in (§6.1).
-        let bundle = if slot.placement == Placement::Inside.as_str() {
-            self.agent_installed(false).await
-        } else {
-            Ok(())
-        };
+        let bundle =
+            if slot.placement == Placement::Inside.as_str() && !super::is_ssh(&script.env.repo) {
+                self.agent_installed(false).await
+            } else {
+                Ok(())
+            };
         let created = match bundle {
             Err(e) => Err(e),
             Ok(()) => match script.create().await {
@@ -740,7 +780,7 @@ impl Shared {
 
     /// Fill in an issue/PR body from GitHub when the picker only had the title.
     async fn enrich_origin(&self, repo: &Path, mut origin: Origin) -> Origin {
-        let gh = Gh::new(repo);
+        let gh = self.gh(repo);
         match origin.kind {
             OriginKind::GhIssue if origin.body.is_empty() => {
                 if let Ok(n) = origin.r#ref.parse::<u64>()
@@ -790,7 +830,7 @@ impl Shared {
         let Ok(repo) = self.repo_path(&repo_id) else {
             return;
         };
-        match Gh::new(&repo).pr(&outcome.r#ref).await {
+        match self.gh(&repo).pr(&outcome.r#ref).await {
             Ok(pr) => {
                 let json = serde_json::to_string(&pr).unwrap_or_default();
                 let core = self.core();
@@ -811,7 +851,7 @@ impl Shared {
         source: &OriginSource,
     ) -> Result<Vec<OriginChoice>> {
         let repo = self.repo_path(repo_id)?;
-        let gh = Gh::new(&repo);
+        let gh = self.gh(&repo);
         Ok(match source {
             OriginSource::GhIssues => gh
                 .list_issues(ListState::Open, 100)
@@ -892,7 +932,7 @@ impl Shared {
             );
             return Ok(());
         }
-        let gh = Gh::new(self.repo_path(&repo_id)?);
+        let gh = self.gh(&self.repo_path(&repo_id)?);
         let pr = match linked_pr {
             Some(n) => gh.pr(&n).await?,
             None => gh
@@ -983,7 +1023,7 @@ fn slot_name(origin: &Origin) -> String {
 }
 
 /// `slots/examples` next to the app bundle (release) or in the workspace (dev).
-fn bundled_examples_dir() -> PathBuf {
+pub(super) fn bundled_examples_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|d| d.join("../Resources/slots")))

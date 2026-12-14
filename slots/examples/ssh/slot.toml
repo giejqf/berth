@@ -1,0 +1,3 @@
+name = "ssh"
+description = "Remote Git worktree over SSH"
+agent_placement = "inside"

@@ -103,6 +103,11 @@ jobs:
           # Nothing of Anthropic's in the image: the app downloads it (ADR 0029).
           sidecar="$mnt/Berth.app/Contents/Resources/sidecar"
           test -f "$sidecar/claude-agent-sdk.json"
+          test -s "$sidecar/ssh-runtime"
+          test -x "$sidecar/../slots/ssh/slot.sh"
+          test -x "$sidecar/../slots/ssh/gh.sh"
+          test -f "$sidecar/../slots/ssh/helper.sh"
+          test -f "$sidecar/../slots/ssh/install.sh"
           test ! -e "$sidecar/claude"
           if grep -q CLAUDE_AGENT_SDK_VERSION "$sidecar/sidecar.mjs"; then
             echo "the Claude Agent SDK is bundled into sidecar.mjs"; exit 1

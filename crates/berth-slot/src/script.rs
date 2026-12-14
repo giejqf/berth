@@ -29,7 +29,7 @@ const STDERR_TAIL: usize = 16 * 1024;
 /// Environment every `slot.sh` subcommand receives.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SlotEnv {
-    /// Host repo path (`BERTH_REPO`).
+    /// Host repo path or SSH address (`BERTH_REPO`).
     pub repo: PathBuf,
     /// `BERTH_SLOT_ID`.
     pub slot_id: String,

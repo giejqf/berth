@@ -54,6 +54,9 @@ impl Shared {
     /// The user trusts the repository's type `name` as its files are now.
     pub(super) fn trust_slot_type(&self, repo_id: &str, name: &str) -> Result<()> {
         let path = self.repo_path(repo_id)?;
+        if super::is_ssh(&path) {
+            return Err(anyhow!("SSH workspaces use only the bundled SSH slot"));
+        }
         let found = berth_slot::discover_slot_types(&berth_slot::global_slots_dir(), &path);
         let ty = found
             .types

@@ -11,6 +11,7 @@
 // Codex (ADR 0038): dist/codex.json names the native package for each Mac
 // CPU of the version package.json pins, with pnpm-lock.yaml's checksum.
 
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -89,6 +90,26 @@ const manifest = {
   claude: { aarch64: pkg(`${SDK}-darwin-arm64`), x86_64: pkg(`${SDK}-darwin-x64`) },
 };
 writeFileSync(join(dist, "claude-agent-sdk.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+
+// Bootstrap needs to verify Node itself before it can read JSON. Each row
+// is CPU, install directory, SHA-512 and npm URL. Only the remote host
+// downloads these packages. The first line identifies the complete helper.
+const nodeVersion = "22.24.0";
+const nodeHashes = {
+  x64: "bd960f941dc8bede095da8f8fc9c90cb714e80bf01ac4c04a0d3218c3039360cdf92eba862adda948e358ea7403233976d3a7551ce262ed914e1824579590a23",
+  arm64: "f909eb171c3d051d7fb9c66a633d2f0e1813277b701ba342d30df3cce55175e26f486804d3db7e1564734f3d8844bd9e354918c76d96168036f032aa7bd98b1e",
+};
+const runtime = [`all claude-agent-sdk ${manifest.sdk.sha512} ${manifest.sdk.url}`];
+for (const [cpu, hash] of Object.entries(nodeHashes)) {
+  const claude = pkg(`${SDK}-linux-${cpu}`);
+  runtime.push(`${cpu} claude-code ${claude.sha512} ${claude.url}`);
+  runtime.push(`${cpu} node ${hash} https://registry.npmjs.org/node-linux-${cpu}/-/node-linux-${cpu}-${nodeVersion}.tgz`);
+}
+const helper = createHash("sha256").update(runtime.join("\n")).update(readFileSync(join(dist, "sidecar.mjs")));
+for (const file of ["ssh/install.sh", "ssh/helper.sh", "worktree/slot.sh"]) {
+  helper.update(readFileSync(join(root, "../slots/examples", file)));
+}
+writeFileSync(join(dist, "ssh-runtime"), [helper.digest("hex"), ...runtime, ""].join("\n"));
 
 // What the app downloads for Pi: every package the lockfile installs, where
 // it goes, and its checksum. Optional packages only when built for macOS (the

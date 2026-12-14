@@ -966,8 +966,10 @@ impl Render for NewWorkflowForm {
         let host = self.on_host(cx);
         let picked = self.agent(cx);
         let berth = cx.global::<super::Berth>();
-        let first = berth.provider.provider.new_agent(true);
-        let agent_note = if !host {
+        let first = berth.provider.provider.new_agent(host);
+        let agent_note = if crate::backend::is_ssh(&state.snapshot.repo.path) {
+            "sign in on the host with ~/.berth/bin/claude auth login".to_owned()
+        } else if !host {
             "this slot type runs its own agent, Claude Code".to_owned()
         } else if picked == Agent::Codex {
             codex_note(&berth.codex)

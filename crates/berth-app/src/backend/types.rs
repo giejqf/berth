@@ -736,6 +736,9 @@ pub enum UiEvent {
         repo_id: String,
         slot_type: String,
     },
+    SshOpening {
+        path: PathBuf,
+    },
     RepoFailed {
         path: PathBuf,
         message: String,

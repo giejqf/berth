@@ -71,6 +71,7 @@ More reference types (docker, Lima VM) live in [`slots/examples/`](slots/example
 
 | Shortcut | Action |
 |---|---|
+| ⌥⌘O | Open a remote repository over SSH |
 | ⌘N | New workflow: a thought, a GitHub issue or PR, a connector's item |
 | ⌘↩ | Send a prompt or an answer |
 | ⌘. | Interrupt the agent |
@@ -79,6 +80,28 @@ More reference types (docker, Lima VM) live in [`slots/examples/`](slots/example
 | ⌘1–9 · ⌘⇧] / ⌘⇧[ | Go to a slot · the next / previous one |
 | ⌘⇧A | Jump to the slot that needs you |
 | ⌘K | Command palette: every action and its keys |
+
+## Remote workspaces over SSH
+
+1. Choose a trusted Linux host (x86_64 or arm64 with glibc) with Git, Bash,
+   curl, tar, GNU coreutils and access to the npm registry. Verify the host key
+   in Terminal and make sure SSH works without a password prompt. You can use
+   a host alias from `~/.ssh/config`.
+2. Choose **File › Open over SSH…** (⌥⌘O) or **Open over SSH…** on Welcome.
+   Enter an existing Git checkout, for example
+   `ssh://dev@build:2222/home/dev/project` or `ssh://build/home/dev/project`.
+   Berth installs its helper, Node.js and Claude Code under `~/.berth` on
+   that host. No sudo or local clone is needed.
+3. Sign in on the host with `~/.berth/bin/claude auth login`. For GitHub
+   integration, install `gh` there and run `gh auth login`. Start a workflow
+   with ⌘N. The terminal, agent, tests and Git operations run in a separate
+   remote worktree for each slot.
+
+SSH slots run Claude Code with automatic approvals. Berth keeps the event flow
+and review UI on your Mac. It does not forward the Mac's Claude sign-in,
+SSH agent or connector keys. Codex, Pi and the Mac's model proxy are local
+only. Reopen the same address to reconnect. Destroying a slot removes its
+remote worktree and keeps the branch.
 
 ## Development
 

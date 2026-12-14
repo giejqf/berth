@@ -234,12 +234,11 @@ impl Render for Welcome {
                             .on_click(|_, _, cx| prompt_open_repository(cx)),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .ty(ty::META)
-                            .text_color(t.text3)
-                            .child("Any local git repo. Berth creates its own worktrees; your checkout stays untouched."),
+                        Btn::new("open-ssh")
+                            .size(Size::S36)
+                            .label("Open over SSH…")
+                            .hint("⌥⌘O")
+                            .on_click(|_, _, cx| super::prompt_open_ssh(cx)),
                     ),
             )
             .when_some(self.error.clone(), |d, e| d.child(div().ty(ty::META).text_color(t.danger).child(e)))

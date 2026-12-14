@@ -50,7 +50,7 @@ struct Package {
 #[derive(Debug, Clone)]
 pub struct Install {
     /// `Contents/Resources/sidecar`: the sidecar as built.
-    source: PathBuf,
+    pub(super) source: PathBuf,
     /// Where the sidecar runs from (`BERTH_SIDECAR_BUNDLE`).
     pub bundle_dir: PathBuf,
     manifest: Manifest,

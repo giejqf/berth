@@ -567,6 +567,7 @@ fn example_types_load_and_parse() {
     let expected = [
         ("worktree", Placement::Host),
         ("docker", Placement::Inside),
+        ("ssh", Placement::Inside),
         ("vm", Placement::Host),
     ];
     let types = discover_slot_types(&examples_dir(), Path::new("/nonexistent")).types;
@@ -715,4 +716,132 @@ async fn worktree_fetches_a_remote_base_it_has_not_seen() {
     env.branch = "nope".to_owned();
     let err = SlotScript::new(ty, env).create().await.unwrap_err();
     assert!(err.to_string().contains("could not fetch"), "{err}");
+}
+
+#[test]
+fn ssh_refuses_options_passwords_and_invalid_ports_before_connecting() {
+    for repo in [
+        "ssh://-oProxyCommand=test/repo",
+        "ssh://user:password@server/repo",
+        "ssh://server:0/repo",
+        "ssh://server:65536/repo",
+        "ssh://server",
+        "ssh://server/line\nbreak",
+    ] {
+        let out = std::process::Command::new(examples_dir().join("ssh/slot.sh"))
+            .arg("open")
+            .env("BERTH_REPO", repo)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(text(&out.stderr).starts_with("Berth SSH:"), "{repo}");
+    }
+}
+
+/// Stand in for the remote login shell. Exercise the real command quoting,
+/// cached helper, slot lifecycle and Git runner without networking or npm.
+#[tokio::test]
+async fn ssh_worktree_and_streams() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let repo = home.join("Al's $(echo project)");
+    init_repo(&repo);
+    let dir = home.join("ssh");
+    fs::create_dir(&dir).unwrap();
+    let src = examples_dir().join("ssh");
+    fs::copy(src.join("slot.toml"), dir.join("slot.toml")).unwrap();
+    let transport = fs::read_to_string(src.join("slot.sh")).unwrap();
+    let ssh = home.join("mock-ssh");
+    fs::write(
+        &ssh,
+        r#"#!/bin/bash
+[[ " $* " == *' -p 7722 -T dev@build '* ]] || exit 77
+exec bash -c "${!#}"
+"#,
+    )
+    .unwrap();
+    make_executable(&ssh);
+    fs::write(
+        dir.join("slot.sh"),
+        transport.replace("/usr/bin/ssh", &format!("\"{}\"", ssh.display())),
+    )
+    .unwrap();
+    let ty = load_type(&dir);
+    let mut env = slot_env(&home, &repo);
+    env.repo = format!("ssh://dev@build:7722{}", repo.display()).into();
+    env.slot_id = "01899999-1234-7777-aaaa-bbbbbbbbbbbb".into();
+    env.extra.push(("HOME".into(), home.display().to_string()));
+    let hash = "a".repeat(64);
+    let helper = home.join(".berth/helpers").join(&hash);
+    fs::create_dir_all(helper.join("node/bin")).unwrap();
+    fs::copy(src.join("helper.sh"), helper.join("helper.sh")).unwrap();
+    fs::copy(
+        examples_dir().join("worktree/slot.sh"),
+        helper.join("slot.sh"),
+    )
+    .unwrap();
+    let node = helper.join("node/bin/node");
+    fs::write(
+        &node,
+        "#!/bin/sh\ntest \"$1\" = \"$BERTH_SIDECAR_BUNDLE/sidecar.mjs\" && cat\n",
+    )
+    .unwrap();
+    make_executable(&node);
+    fs::create_dir_all(&env.sidecar_bundle).unwrap();
+    fs::write(env.sidecar_bundle.join("ssh-runtime"), format!("{hash}\n")).unwrap();
+
+    let out = std::process::Command::new(ty.script())
+        .arg("open")
+        .envs(env.vars())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), env.repo.to_string_lossy());
+    let mut root = env.clone();
+    root.slot_id.clear();
+    let root = SlotScript::new(ty.clone(), root);
+    assert_eq!(berth_git::default_base_ref(&root).await.unwrap(), "main");
+
+    let script = SlotScript::new(ty, env);
+    let checkout = script.create().await.unwrap().path;
+    assert!(script.status().await.unwrap().unwrap().ready);
+    let before = berth_git::snapshot(&script, &berth_git::SnapshotIndex::GitDir)
+        .await
+        .unwrap();
+    let name = "note ' $(echo test).txt";
+    let out = script
+        .exec(
+            Some(&checkout),
+            "sh",
+            &strings(&["-c", "cat > \"$1\"; echo detail >&2; exit 7", "sh", name]),
+            Some(b"hello\n".to_vec()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, 7);
+    assert_eq!(text(&out.stderr), "detail");
+    let after = berth_git::snapshot(&script, &berth_git::SnapshotIndex::GitDir)
+        .await
+        .unwrap();
+    let diff = berth_git::diff_trees(&script, &before.0, &after.0)
+        .await
+        .unwrap();
+    assert_eq!(diff.files[0].new_path.as_deref(), Some(name));
+    let bytes = b"first\nsecond\0\xff".to_vec();
+    let bundle = script.env.sidecar_bundle.join("sidecar.mjs");
+    let out = script
+        .exec(
+            None,
+            "node",
+            &[bundle.display().to_string()],
+            Some(bytes.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.stdout, bytes);
+    script.destroy().await.unwrap();
+    script.destroy().await.unwrap();
+    assert!(!Path::new(&checkout).exists());
+    assert!(repo.join("README.md").exists());
+    assert!(!repo.join(name).exists());
 }

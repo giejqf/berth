@@ -128,7 +128,10 @@ impl Shared {
         }
         // Berth.app's first agent waits for the SDK and Claude Code to
         // download; Pi's and Codex's, for the SDK (the sidecar loads it).
-        self.agent_installed(host && !pi && !codex).await?;
+        let remote = super::is_ssh(&repo.path);
+        if !remote {
+            self.agent_installed(host && !pi && !codex).await?;
+        }
         if pi {
             self.npm_installed(Bundle::Pi).await?;
         }
@@ -137,7 +140,12 @@ impl Shared {
             .clone()
             .ok_or_else(|| anyhow!("the slot has no checkout yet"))?;
         let script = self.slot_script(&slot)?;
-        let connectors = self.enabled_connectors();
+        let connectors = if remote {
+            super::ssh::check_auth(&script).await?;
+            Vec::new()
+        } else {
+            self.enabled_connectors()
+        };
 
         // Install connector skills into the checkout (§8.2).
         for c in &connectors {
@@ -224,7 +232,7 @@ impl Shared {
             }
             cmd
         } else {
-            let (program, args) = self.launch.inside_args();
+            let (program, args) = super::SidecarLaunch::inside_args(&script.env.sidecar_bundle);
             script.exec_command(None, &program, &args)
         };
         let (sidecar, events) = Sidecar::spawn(cmd)?;
@@ -304,7 +312,7 @@ impl Shared {
         lock(&self.session_limits).insert(wf.id.clone(), limits);
         tokio::spawn(
             self.clone()
-                .pump(wf.id.clone(), agent, session.clone(), events),
+                .pump(wf.id.clone(), agent, remote, session.clone(), events),
         );
         Ok(session)
     }
@@ -688,6 +696,7 @@ impl Shared {
         self: Arc<Self>,
         workflow_id: String,
         agent: Agent,
+        remote: bool,
         session: Arc<Session>,
         mut events: UnboundedReceiver<SidecarEvent>,
     ) {
@@ -702,12 +711,12 @@ impl Shared {
                         continue;
                     }
                     match &msg.body {
-                        // Through the proxy, Claude Code's models, plan and
-                        // account aren't what the agent runs on (ADR 0023).
+                        // A remote account never replaces the Mac's. Through
+                        // the proxy these reports do not apply either (ADR 0023).
                         berth_protocol::SidecarToApp::SessionModels(_)
                         | berth_protocol::SidecarToApp::SessionQuota(_)
                         | berth_protocol::SidecarToApp::SessionAccount(_)
-                            if lock(&self.via_proxy).contains_key(&workflow_id) => {}
+                            if remote || lock(&self.via_proxy).contains_key(&workflow_id) => {}
                         // Codex's are its own, kept apart from Claude Code's (ADR 0038).
                         berth_protocol::SidecarToApp::SessionModels(m) if agent == Agent::Codex => {
                             self.remember_codex_models(&m.models);
