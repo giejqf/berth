@@ -68,7 +68,7 @@ impl Shared {
     /// The proxy's upstream for `p`; `None` when it isn't set up. It stays
     /// while agents switch back to Claude Code's account: a session that
     /// started on the API finishes its round there, then restarts (ADR 0037).
-    fn upstream(&self, p: &Provider) -> Option<Upstream> {
+    pub(super) fn upstream(&self, p: &Provider) -> Option<Upstream> {
         if p.base_url.trim().is_empty() || p.models.is_empty() {
             return None;
         }
@@ -219,7 +219,13 @@ impl Shared {
     }
 
     pub(super) async fn edit_provider(self: &Arc<Self>, edit: ProviderEdit) -> Result<()> {
+        let new_key = matches!(edit, ProviderEdit::Key(_));
         let (before, p, recheck) = self.apply_edit(edit)?;
+        // Each SSH relay uses the configuration it started with. Retire
+        // it when quiet so the next prompt gets the new endpoint and key.
+        if new_key || before != p {
+            self.restart_remote_pi();
+        }
         self.configure_proxy();
         if before.kind == p.kind {
             self.restart_for_models();

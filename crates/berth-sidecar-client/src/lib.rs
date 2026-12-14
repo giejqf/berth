@@ -103,6 +103,20 @@ impl Sidecar {
         ))
     }
 
+    /// A transport wrapper consumes this first line before executing the
+    /// sidecar. Keep the SSH relay token off argv and out of NDJSON and logs.
+    pub fn spawn_with_bootstrap(
+        cmd: Command,
+        token: &str,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<SidecarEvent>), ClientError> {
+        let (sidecar, events) = Self::spawn(cmd)?;
+        sidecar
+            .tx
+            .send(token.to_owned())
+            .map_err(|_| ClientError::Closed)?;
+        Ok((sidecar, events))
+    }
+
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
         self.pid

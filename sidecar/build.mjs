@@ -105,14 +105,8 @@ for (const [cpu, hash] of Object.entries(nodeHashes)) {
   runtime.push(`${cpu} claude-code ${claude.sha512} ${claude.url}`);
   runtime.push(`${cpu} node ${hash} https://registry.npmjs.org/node-linux-${cpu}/-/node-linux-${cpu}-${nodeVersion}.tgz`);
 }
-const helper = createHash("sha256").update(runtime.join("\n")).update(readFileSync(join(dist, "sidecar.mjs")));
-for (const file of ["ssh/install.sh", "ssh/helper.sh", "worktree/slot.sh"]) {
-  helper.update(readFileSync(join(root, "../slots/examples", file)));
-}
-writeFileSync(join(dist, "ssh-runtime"), [helper.digest("hex"), ...runtime, ""].join("\n"));
-
 // What the app downloads for Pi: every package the lockfile installs, where
-// it goes, and its checksum. Optional packages only when built for macOS (the
+// it goes, and its checksum. Include platform-specific packages for each target (the
 // clipboard's binaries; not koffi, which Pi's terminal UI alone uses). The
 // app skips a package built for the other CPU.
 const piDir = join(root, "pi");
@@ -122,26 +116,46 @@ if (piVersion !== devPi) throw new Error(`pi/package.json pins ${PI} ${piVersion
 const piLock = JSON.parse(readFileSync(join(piDir, "package-lock.json"), "utf8"));
 const CPU = { arm64: "aarch64", x64: "x86_64" };
 const piPackages = [];
+const sshPackages = [];
 for (const [path, p] of Object.entries(piLock.packages)) {
   if (!path || p.link || p.dev) continue;
   const macos = p.os?.includes("darwin");
-  if (p.os && !macos) continue;
-  if (p.optional && !macos) continue;
+  const linux = p.os?.includes("linux") && p.libc?.includes("glibc");
+  if ((p.os || p.optional) && !macos && !linux) continue;
   const integrity = /^sha512-([A-Za-z0-9+/=]+)$/.exec(p.integrity ?? "");
   if (!integrity || !p.resolved?.startsWith("https://registry.npmjs.org/")) {
     throw new Error(`pi/package-lock.json: ${path} has no npm tarball with a sha512`);
   }
   const cpus = (p.cpu ?? []).map((c) => CPU[c]).filter(Boolean);
   if (p.cpu && cpus.length === 0) continue;
+  const sha512 = Buffer.from(integrity[1], "base64").toString("hex");
+  if (!macos) {
+    if (!/^node_modules\/[a-zA-Z0-9@_.+/-]+$/.test(path) || path.includes("..")) throw new Error(`invalid Pi package path ${path}`);
+    for (const cpu of cpus.length ? cpus : ["all"]) {
+      sshPackages.push(`${cpu} ${path} ${sha512} ${p.resolved}`);
+    }
+  }
+  if (linux) continue;
   piPackages.push({
     path,
     url: p.resolved,
-    sha512: Buffer.from(integrity[1], "base64").toString("hex"),
+    sha512,
     ...(cpus.length ? { cpu: cpus } : {}),
   });
 }
 const piManifest = { version: piVersion, entry: `node_modules/${PI}/dist/index.js`, packages: piPackages };
 writeFileSync(join(dist, "pi.json"), `${JSON.stringify(piManifest, null, 2)}\n`);
+
+// An SSH host downloads Pi only when a Pi session starts. The package
+// digest lets multiple Berth builds share one verified installation.
+const sshPi = sshPackages.join("\n") + "\n";
+const piDigest = createHash("sha256").update(sshPi).digest("hex");
+writeFileSync(join(dist, "ssh-pi"), `${piDigest}\n${sshPi}`);
+const helper = createHash("sha256").update(piDigest).update(runtime.join("\n")).update(readFileSync(join(dist, "sidecar.mjs")));
+for (const file of ["ssh/install.sh", "ssh/install-pi.sh", "ssh/helper.sh", "worktree/slot.sh"]) {
+  helper.update(readFileSync(join(root, "../slots/examples", file)));
+}
+writeFileSync(join(dist, "ssh-runtime"), [helper.digest("hex"), ...runtime, ""].join("\n"));
 
 // What the app downloads for Codex: its native package for each Mac CPU
 // (npm publishes them as versions of the same package), unpacked where the

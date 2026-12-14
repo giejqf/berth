@@ -756,6 +756,12 @@ async fn ssh_worktree_and_streams() {
         &ssh,
         r#"#!/bin/bash
 [[ " $* " == *' -p 7722 -T dev@build '* ]] || exit 77
+[[ $* != *relay-token* ]] || exit 78
+if [[ $* == *pi-sidecar* ]]; then
+    [[ " $* " == *' -R 127.0.0.1:49181:127.0.0.1:49181 '* && $* == *'ExitOnForwardFailure=yes'* ]] || exit 79
+else
+    [[ $* == *'ClearAllForwardings=yes'* && " $* " != *' -R '* ]] || exit 80
+fi
 exec bash -c "${!#}"
 "#,
     )
@@ -783,7 +789,16 @@ exec bash -c "${!#}"
     let node = helper.join("node/bin/node");
     fs::write(
         &node,
-        "#!/bin/sh\ntest \"$1\" = \"$BERTH_SIDECAR_BUNDLE/sidecar.mjs\" && cat\n",
+        r#"#!/bin/sh
+set -eu
+test "$1" = "$BERTH_SIDECAR_BUNDLE/sidecar.mjs"
+if [ -n "${BERTH_PI_RELAY_PORT:-}" ]; then
+    test "$BERTH_PI_API_KEY" = relay-token
+    test "$BERTH_PI_AGENT_DIR" = "$HOME/.berth/pi-agent"
+    test "$BERTH_PI_DIR" = "$HOME/.berth/pi/test-digest"
+fi
+cat
+"#,
     )
     .unwrap();
     make_executable(&node);
@@ -838,6 +853,24 @@ exec bash -c "${!#}"
         )
         .await
         .unwrap();
+    assert_eq!(out.stdout, bytes);
+
+    // Pi consumes only the relay token. The sidecar still sees the same bytes.
+    fs::write(helper.join("ssh-pi"), "test-digest\n").unwrap();
+    fs::create_dir_all(home.join(".berth/pi/test-digest")).unwrap();
+    let mut pi = script.env.clone();
+    pi.extra
+        .push(("BERTH_PI_RELAY_PORT".into(), "49181".into()));
+    let out = SlotScript::new(script.ty.clone(), pi)
+        .exec(
+            None,
+            "node",
+            &[bundle.display().to_string()],
+            Some([b"relay-token\n".as_slice(), &bytes].concat()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, 0, "{}", text(&out.stderr));
     assert_eq!(out.stdout, bytes);
     script.destroy().await.unwrap();
     script.destroy().await.unwrap();

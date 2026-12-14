@@ -98,7 +98,7 @@ impl Render for Connection {
                     .child(bare_input(&self.address).disabled(self.busy)),
             )
             .child(div().text_color(t.text2).child(
-                "Use a trusted Linux host. Berth installs a helper in ~/.berth and runs Claude Code there with automatic approvals. Sign in on the host.",
+                "Use a trusted Linux host. Berth installs a helper in ~/.berth and runs Claude Code or Pi there with automatic approvals. Choose Pi in Model provider settings.",
             ))
             .when_some(self.error.clone(), |d, message| d.child(div().text_color(t.danger).child(message)))
             .child(

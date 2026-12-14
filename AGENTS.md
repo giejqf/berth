@@ -102,7 +102,8 @@ Under an OpenAI-compatible model provider, Claude Code on the host sends its mod
 requests to `berth-proxy` on `127.0.0.1` (`ANTHROPIC_BASE_URL`), which sends them on in
 the Responses API or as Chat Completions (ADR 0023, ADR 0025). Nothing else about a
 session changes. If Settings picks Pi there, the sidecar runs Pi's SDK in place of
-Claude Code's, and Pi sends its requests to the API itself (ADR 0033).
+Claude Code's, and Pi speaks the API directly (ADR 0033). Remote Pi sends those requests
+through a dedicated relay on the Mac (ADR 0041).
 
 ### 3.1 Repo layout
 
@@ -604,6 +605,14 @@ stdio protocol, file streams, Git commands and terminal PTYs. With no slot id
 the helper runs repo queries in the remote root. Each slot gets its own Git
 worktree. Claude Code and gh use remote authentication. History lists Berth
 workflows, and an SSH session never replaces the Mac's account or quota.
+
+With Pi selected under an OpenAI-compatible provider, new SSH conversations
+use Pi (ADR 0041). The helper installs the packages in `ssh-pi` on first use
+and stores sessions in `~/.berth/pi-agent`. A dedicated SSH connection forwards
+one remote loopback port to a per-session Mac relay. The helper consumes its
+token from stdin before starting the sidecar, whose NDJSON is unchanged.
+Only the configured API and models are available. The provider key stays on
+the Mac. Claude Code still signs in on the host. Codex remains local.
 
 ---
 
@@ -1153,18 +1162,19 @@ settles nothing (ADR 0013).
   taken out of Settings runs on the default meanwhile. Plan limits and the account
   hide under the provider, and the Claude Code row says
   what agents run on ("via openrouter.ai"), or blocks them with Settings… until the
-  API has a URL and a model. `inside` slots sign in by themselves, as before.
+  API has a URL and a model. Claude Code in `inside` slots signs in by itself.
 - **Pi** (ADR 0033; `sidecar/src/pi.ts`, `backend/npm_install.rs`): under an
   OpenAI-compatible API, Settings › Model provider › Agent picks Claude Code (through
-  the proxy) or Pi for new conversations in host slots; picking Pi starts its download,
+  the proxy on this Mac) or Pi for new conversations on this Mac and over SSH
+  (§6.4). Picking Pi starts its local download,
   and the row says how it goes. A conversation keeps the agent it started on
   (`workflows.agent`, set at its first session; under Claude Code's account a Pi one
   says to switch back, or start anew); the composer's model chip reads "Pi · model".
   Pi gets the base URL, the API, the models and their windows in `session.start.pi`,
-  the key in the sidecar's environment (`BERTH_PI_API_KEY`, taken out before the agent
-  runs anything, given to Pi as a runtime key), and keeps its sessions in
-  `Application Support/Berth/pi-agent/` (`BERTH_PI_AGENT_DIR`), apart from the user's
-  own Pi: no extensions or prompt templates, settings in memory. Its tools are its
+  the key (a relay token over SSH) in the sidecar's environment
+  (`BERTH_PI_API_KEY`, taken out before the agent runs anything, given to Pi as
+  a runtime key), and keeps its sessions in `BERTH_PI_AGENT_DIR` (on this Mac,
+  `Application Support/Berth/pi-agent/`), apart from the user's own Pi: no extensions or prompt templates, settings in memory. Its tools are its
   own (`read`, `bash`, `edit`, `write`) and Berth's; the round rules, nodes and flow
   are Claude Code's. A model reasons only when the slot sets an effort (`max` is Pi's
   `xhigh`). A rewind branches Pi's session tree at the entry before the message; a
@@ -1517,8 +1527,8 @@ owns it? what node type does it produce?
   (its own providers and sign-ins), its extensions and prompt templates; Pi's
   subagents of a type (`.claude/agents/`) or of their own, and its commands in the
   background.
-- `inside` slots' agents on the model provider (the proxy listens on the host's
-  loopback, and Pi runs only on the host); model APIs other than OpenAI's Responses and Chat Completions (Gemini's
+- The Mac's model provider for `inside` slots other than SSH Pi (ADR 0041).
+  Model APIs other than OpenAI's Responses and Chat Completions (Gemini's
   own); passing reasoning back to a provider beyond the tool loop under way
   (ADR 0037).
 

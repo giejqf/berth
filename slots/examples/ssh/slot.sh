@@ -24,9 +24,22 @@ mkdir -m 700 "$temp" 2>/dev/null || {
         die "Unsafe SSH control directory $temp"
 }
 ssh=(/usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=12
-    -o ForwardAgent=no -o ClearAllForwardings=yes -o ForwardX11=no
-    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ControlMaster=auto
-    -o ControlPersist=60 -o "ControlPath=$temp/%C")
+    -o ForwardAgent=no -o ForwardX11=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
+if [[ $# == 4 && $1 == exec && $2 == -- && $3 == node && $4 == "$BERTH_SIDECAR_BUNDLE/sidecar.mjs" ]]; then
+    set -- sidecar
+    if [[ -n ${BERTH_PI_RELAY_PORT:-} ]]; then
+        port=$BERTH_PI_RELAY_PORT
+        [[ $port =~ ^[0-9]{1,5}$ ]] || die "Invalid Pi relay port"
+        # A dedicated connection owns this one session's reverse forward.
+        # It must vanish with the sidecar, even when the Git master lives on.
+        ssh+=(-S none -o ControlMaster=no -o ExitOnForwardFailure=yes
+            -R "127.0.0.1:$port:127.0.0.1:$port")
+        set -- pi-sidecar
+    fi
+fi
+if [[ $1 != pi-sidecar ]]; then
+    ssh+=(-o ClearAllForwardings=yes -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$temp/%C")
+fi
 if [[ $host != "$authority" ]]; then
     port=${authority##*:}
     (( 10#$port > 0 && 10#$port <= 65535 )) || die "Invalid SSH port"
@@ -48,8 +61,8 @@ if [[ $1 == open ]]; then
     [[ $root == /* && $root != *[[:cntrl:]]* ]] || die "Unexpected SSH output. Check your login scripts."
     if [[ $result == 'install '* ]]; then
         here=$(cd "$(dirname "$0")" && pwd)
-        COPYFILE_DISABLE=1 tar -czf - -C "$bundle" sidecar.mjs ssh-runtime \
-            -C "$here" helper.sh install.sh -C "$here/../worktree" slot.sh |
+        COPYFILE_DISABLE=1 tar -czf - -C "$bundle" sidecar.mjs ssh-runtime ssh-pi \
+            -C "$here" helper.sh install.sh install-pi.sh -C "$here/../worktree" slot.sh |
             "${ssh[@]}" -T "$host" "set -eu
                 umask 077
                 mkdir -p \"\$HOME/.berth/helpers\"
@@ -69,9 +82,6 @@ fi
 
 tty=-T
 if [[ $1 == exec && -t 0 && -t 1 ]]; then tty=-tt; fi
-if [[ $# == 4 && $1 == exec && $2 == -- && $3 == node && $4 == "$bundle/sidecar.mjs" ]]; then
-    set -- sidecar
-fi
 command="exec bash \"\$HOME/$remote/helper.sh\""
 for arg in "$repo" "${BERTH_SLOT_ID:-}" "${BERTH_BRANCH:-}" "${BERTH_BASE_REF:-}" "$@"; do
     command="$command $(quote "$arg")"

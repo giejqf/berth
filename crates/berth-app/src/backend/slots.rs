@@ -355,7 +355,7 @@ impl Shared {
             codex_model: None,
             codex_effort: None,
         };
-        let agent = self.starting_agent(req, &slot.placement);
+        let agent = self.starting_agent(req, &slot.placement, &repo_path);
         let wf = {
             let core = self.core();
             core.store.insert_slot(&mut slot)?;
@@ -369,7 +369,7 @@ impl Shared {
             if let Some(from) = &req.from_workflow {
                 core.store.set_workflow_from(&wf.id, from)?;
             }
-            if agent == Agent::Codex {
+            if agent != Agent::Claude {
                 core.store.set_workflow_agent(&wf.id, agent)?;
             }
             wf
@@ -384,11 +384,10 @@ impl Shared {
     /// The agent a new workflow starts on (ADR 0038): the one New workflow
     /// picked, else a follow-up's or requested slot's source's when that is
     /// Codex, else Settings' default. Codex runs only in slots on this Mac.
-    /// Anything but Codex is decided at its first session, as before (the
-    /// model provider may make it Pi).
-    fn starting_agent(&self, req: &NewWorkflow, placement: &str) -> Agent {
+    /// SSH follows the provider's agent choice even before its first turn.
+    fn starting_agent(&self, req: &NewWorkflow, placement: &str, repo: &Path) -> Agent {
         if placement == Placement::Inside.as_str() {
-            return Agent::Claude;
+            return self.provider().new_agent(super::is_ssh(repo));
         }
         if let Some(agent) = req.agent {
             return agent;
@@ -464,14 +463,14 @@ impl Shared {
         // Record the branch the checkout is on now; earlier work may have moved it.
         self.refresh_branch(&slot).await?;
         let origin = self.enrich_origin(&repo_path, req.origin.clone()).await;
-        let agent = self.starting_agent(req, &slot.placement);
+        let agent = self.starting_agent(req, &slot.placement, &repo_path);
         let (wf, slot) = {
             let core = self.core();
             let wf = Engine::create_workflow(&core.store, slot_id, origin.clone())?;
             if let Some(from) = &req.from_workflow {
                 core.store.set_workflow_from(&wf.id, from)?;
             }
-            if agent == Agent::Codex {
+            if agent != Agent::Claude {
                 core.store.set_workflow_agent(&wf.id, agent)?;
             }
             (wf, core.store.slot(slot_id)?)

@@ -556,3 +556,55 @@ async fn a_session_s_effort_reaches_the_model_when_it_is_asked_to_think() {
         .unwrap();
     assert_eq!(hello.status(), 200);
 }
+
+#[tokio::test]
+async fn remote_pi_has_one_authenticated_openai_endpoint_and_model_list() {
+    let (base, seen) = fake_upstream().await;
+    for api in [Api::ChatCompletions, Api::Responses] {
+        let relay = Proxy::start_pi(Upstream {
+            base_url: base.clone(),
+            api_key: Some("sk-test".into()),
+            models: vec!["fake-coder".into()],
+            api,
+            ..Upstream::default()
+        })
+        .await
+        .unwrap();
+        let client = reqwest::Client::new();
+        let post = |path: &str, model: &str| {
+            client
+                .post(format!("{}/v1{path}", relay.base_url()))
+                .json(&json!({"model":model, "stream":true}))
+        };
+        let reply = |path: &str, model: &str| post(path, model).bearer_auth(relay.token());
+        assert_eq!(
+            post(api.path(), "fake-coder")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            reply("/messages", "fake-coder")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            reply(api.path(), "other").send().await.unwrap().status(),
+            400
+        );
+        let r = reply(api.path(), "fake-coder").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["content-type"], "text/event-stream");
+        assert!(r.text().await.unwrap().contains("data: "));
+        let request = reply(api.path(), "fake-coder");
+        drop(relay);
+        tokio::task::yield_now().await;
+        assert!(request.send().await.is_err());
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}

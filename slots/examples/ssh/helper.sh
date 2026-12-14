@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The remote end of the slot contract. No daemon, listening port or local
+# The remote end of the slot contract. No daemon or local
 # checkout. The sidecar and PTY inherit the SSH channel directly.
 set -euo pipefail
 umask 077
@@ -23,7 +23,19 @@ fi
 [[ $BERTH_SLOT_ID =~ ^[a-f0-9-]{36}$ ]] || exit 64
 export BERTH_SLOT_STATE="$HOME/.berth/slots/$BERTH_SLOT_ID"
 case $1 in
-    sidecar)
+    sidecar|pi-sidecar)
+        if [[ $1 == pi-sidecar ]]; then
+            read -r digest < "$bundle/ssh-pi"
+            export BERTH_PI_DIR="$HOME/.berth/pi/$digest"
+            export BERTH_PI_AGENT_DIR="$HOME/.berth/pi-agent"
+            if [[ ! -d $BERTH_PI_DIR ]]; then
+                bash "$bundle/install-pi.sh" </dev/null >&2
+            fi
+            # Consume the one-session relay token before handing the rest of
+            # stdin to the NDJSON reader. Never pass it as a command argument.
+            IFS= read -r BERTH_PI_API_KEY
+            export BERTH_PI_API_KEY
+        fi
         cd "$BERTH_SLOT_STATE/checkout"
         exec "$bundle/node/bin/node" "$bundle/sidecar.mjs"
         ;;

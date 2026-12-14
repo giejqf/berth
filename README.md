@@ -92,16 +92,25 @@ More reference types (docker, Lima VM) live in [`slots/examples/`](slots/example
    `ssh://dev@build:2222/home/dev/project` or `ssh://build/home/dev/project`.
    Berth installs its helper, Node.js and Claude Code under `~/.berth` on
    that host. No sudo or local clone is needed.
-3. Sign in on the host with `~/.berth/bin/claude auth login`. For GitHub
-   integration, install `gh` there and run `gh auth login`. Start a workflow
-   with ⌘N. The terminal, agent, tests and Git operations run in a separate
-   remote worktree for each slot.
+3. Choose the agent before starting a workflow with ⌘N.
+   - **Claude Code** uses the host's sign-in. Run
+     `~/.berth/bin/claude auth login` there.
+   - **Pi** uses the Mac's provider. In **Settings › Model provider**, choose
+     an OpenAI-compatible API, configure a model and select **Pi**. Berth
+     installs Pi on the host at first use. SSH must allow reverse TCP
+     forwarding. The host also needs `awk` and `xargs` with parallel support.
+     No Claude sign-in is needed for Pi.
+4. For GitHub integration, install `gh` on the host and run `gh auth login`.
 
-SSH slots run Claude Code with automatic approvals. Berth keeps the event flow
-and review UI on your Mac. It does not forward the Mac's Claude sign-in,
-SSH agent or connector keys. Codex, Pi and the Mac's model proxy are local
-only. Reopen the same address to reconnect. Destroying a slot removes its
-remote worktree and keeps the branch.
+The agent, terminal, tests and Git operations run in a separate remote worktree
+for each slot. Agents run with automatic approvals. Berth keeps the event flow
+and review UI on your Mac. It does not forward the Mac's Claude sign-in, SSH
+agent or connector keys. Pi sends model requests through an SSH tunnel to
+Berth, which adds the provider key on the Mac. This works with a model server
+on the Mac's localhost, too. Codex remains local.
+
+Reopen the same address to reconnect. Existing conversations keep their agent.
+Destroying a slot removes its remote worktree and keeps the branch.
 
 ## Development
 

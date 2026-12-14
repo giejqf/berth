@@ -30,7 +30,13 @@ use crate::shape::Shape;
 use crate::stream::{Event, SseLines, Translator, events_for};
 use crate::{Api, Effort, Upstream};
 
-type Body = UnsyncBoxBody<Bytes, Infallible>;
+type Body = UnsyncBoxBody<Bytes, reqwest::Error>;
+
+fn full(data: Bytes) -> Body {
+    Full::new(data)
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
 
 /// A ping when nothing went to Claude Code for this long (a model reasoning
 /// before it writes), so the stream never looks stalled.
@@ -100,9 +106,32 @@ impl Proxy {
     /// No port could be had, or the HTTP client couldn't be made (the Mac's
     /// certificates unreadable).
     pub async fn start() -> std::io::Result<Self> {
+        Self::listen(None).await
+    }
+
+    /// A dedicated, authenticated OpenAI endpoint for one SSH Pi session.
+    /// The remote side receives only the short-lived token.
+    ///
+    /// # Errors
+    /// The listener or HTTP client could not be created.
+    pub async fn start_pi(upstream: Upstream) -> std::io::Result<Self> {
+        Self::listen(Some(upstream)).await
+    }
+
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    async fn listen(upstream: Option<Upstream>) -> std::io::Result<Self> {
+        let pi = upstream.is_some();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder();
+        if pi {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        let client = builder
             .connect_timeout(Duration::from_secs(30))
             // Between bytes, not overall: an answer may stream for minutes.
             .read_timeout(Duration::from_secs(600))
@@ -110,13 +139,15 @@ impl Proxy {
             .map_err(std::io::Error::other)?;
         let state = Arc::new(State {
             token: format!("berth-{}", uuid::Uuid::new_v4().simple()),
-            upstream: RwLock::new(None),
+            upstream: RwLock::new(upstream),
             client,
             shapes: Mutex::default(),
             sessions: RwLock::default(),
         });
         let serving = state.clone();
         let task = tokio::spawn(async move {
+            // Dropping the relay also revokes existing keep-alive connections.
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 let stream = match listener.accept().await {
                     Ok((stream, _)) => stream,
@@ -126,11 +157,18 @@ impl Proxy {
                         continue;
                     }
                 };
+                while connections.try_join_next().is_some() {}
                 let state = serving.clone();
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let svc = service_fn(move |req| {
                         let state = state.clone();
-                        async move { Ok::<_, Infallible>(handle(state, req).await) }
+                        async move {
+                            Ok::<_, Infallible>(if pi {
+                                relay_pi(&state, req).await
+                            } else {
+                                handle(state, req).await
+                            })
+                        }
                     });
                     if let Err(e) = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
@@ -208,6 +246,48 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// Pi already speaks OpenAI. Only relay the configured POST and an offered
+/// model. Rebuild the request with the Mac's credentials and fixed URL, so
+/// the remote process cannot select a destination or override headers.
+async fn relay_pi(state: &State, req: Request<Incoming>) -> Response<Body> {
+    let error =
+        |status, message: &str| json_response(status, &json!({"error":{"message":message}}));
+    if authorized(&state.token, &req) != Some(None) {
+        return error(401, "Invalid Pi session token.");
+    }
+    let Some(up) = state.upstream() else {
+        return error(503, "The provider is unavailable.");
+    };
+    if req.method() != Method::POST || req.uri().path() != format!("/v1{}", up.api.path()) {
+        return error(404, "This endpoint is unavailable.");
+    }
+    let body = match read_json(req).await {
+        Ok(body) => body,
+        Err(e) => return error_response(&e),
+    };
+    if !body["model"]
+        .as_str()
+        .is_some_and(|id| up.models.iter().any(|m| m == id))
+    {
+        return error(400, "Choose a model in Berth's provider settings.");
+    }
+    let post = state.client.post(up.endpoint(up.api.path())).json(&body);
+    let Ok(resp) = up.authorize(post).send().await else {
+        return error(502, "Berth could not reach the model provider.");
+    };
+    let mut response = Response::builder().status(resp.status());
+    for key in [CONTENT_TYPE, hyper::header::RETRY_AFTER] {
+        if let Some(value) = resp.headers().get(&key) {
+            response = response.header(key, value);
+        }
+    }
+    // A broken upstream stream must fail the downstream body too.
+    let frames = resp.bytes_stream().map(|chunk| chunk.map(Frame::data));
+    response
+        .body(StreamBody::new(frames).boxed_unsync())
+        .unwrap_or_else(|_| error(502, "Invalid model response."))
 }
 
 async fn handle(state: Arc<State>, req: Request<Incoming>) -> Response<Body> {
@@ -544,7 +624,11 @@ fn stream_response(resp: reqwest::Response, mut t: Translator, host: String) -> 
         .status(200)
         .header(CONTENT_TYPE, "text/event-stream")
         .header(CACHE_CONTROL, "no-cache")
-        .body(StreamBody::new(rx).boxed_unsync())
+        .body(
+            StreamBody::new(rx)
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
         .unwrap_or_else(|_| error_response(&ApiError::new(500, "api_error", "response")))
 }
 
@@ -557,7 +641,7 @@ fn sse_response(events: &[Event]) -> Response<Body> {
     Response::builder()
         .status(200)
         .header(CONTENT_TYPE, "text/event-stream")
-        .body(Full::new(Bytes::from(text)).boxed_unsync())
+        .body(full(Bytes::from(text)))
         .unwrap_or_else(|_| error_response(&ApiError::new(500, "api_error", "response")))
 }
 
@@ -565,8 +649,8 @@ fn json_response(status: u16, v: &Value) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(v.to_string())).boxed_unsync())
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed_unsync()))
+        .body(full(Bytes::from(v.to_string())))
+        .unwrap_or_else(|_| Response::new(full(Bytes::new())))
 }
 
 fn error_response(e: &ApiError) -> Response<Body> {

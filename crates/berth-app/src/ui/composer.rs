@@ -1135,15 +1135,23 @@ fn closed_row(t: &Tokens) -> impl IntoElement {
         )
 }
 
-/// The selected slot is still being created (`slot.sh create`, then `status`).
-/// Why the selected slot's agent can't run, and the fix: Claude Code is
-/// signed out (or missing), the OpenAI-compatible API isn't set up, Codex
-/// is signed out for a Codex conversation (ADR 0038), or Node.js is missing,
-/// on this Mac, and the slot's agent runs here. An `inside` slot brings its
-/// own.
+/// Inside slots provide their own runtime. Remote Pi still needs this Mac's
+/// OpenAI-compatible provider to be configured.
 fn agent_blocked(state: &super::RepoState, cx: &App) -> Option<(&'static str, AgentFix)> {
     let entry = state.selected()?;
     if entry.slot.placement == berth_slot::Placement::Inside.as_str() {
+        if entry.facts.agent == berth_protocol::Agent::Pi {
+            let provider = &cx.global::<super::Berth>().provider.provider;
+            if !provider.is_openai() {
+                return Some((
+                    "Switch back to an OpenAI-compatible API to continue with Pi.",
+                    AgentFix::SetUpProvider,
+                ));
+            }
+            return provider
+                .not_ready()
+                .map(|why| (why, AgentFix::SetUpProvider));
+        }
         return None;
     }
     let codex = &cx.global::<super::Berth>().codex;

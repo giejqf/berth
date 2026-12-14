@@ -146,11 +146,11 @@ impl Provider {
         self.kind == ProviderKind::OpenAi
     }
 
-    /// The agent a new conversation starts on in a slot on this Mac
-    /// (`host`); an `inside` slot's is always Claude Code (ADR 0033).
+    /// Pi is available on the Mac and in SSH workspaces (ADR 0041).
+    /// Other inside slots always use Claude Code.
     #[must_use]
-    pub fn new_agent(&self, host: bool) -> Agent {
-        if host && self.is_openai() {
+    pub fn new_agent(&self, supports_pi: bool) -> Agent {
+        if supports_pi && self.is_openai() {
             self.agent
         } else {
             Agent::Claude
@@ -273,6 +273,16 @@ mod tests {
             models: vec!["qwen/qwen3-coder".into(), "deepseek/deepseek-chat".into()],
             ..Provider::default()
         }
+    }
+
+    #[test]
+    fn pi_requires_both_a_compatible_slot_and_the_api() {
+        let mut p = openai();
+        p.agent = Agent::Pi;
+        assert_eq!(p.new_agent(true), Agent::Pi);
+        assert_eq!(p.new_agent(false), Agent::Claude);
+        p.kind = Provider::default().kind;
+        assert_eq!(p.new_agent(true), Agent::Claude);
     }
 
     #[test]

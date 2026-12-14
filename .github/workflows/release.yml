@@ -104,6 +104,8 @@ jobs:
           sidecar="$mnt/Berth.app/Contents/Resources/sidecar"
           test -f "$sidecar/claude-agent-sdk.json"
           test -s "$sidecar/ssh-runtime"
+          test -s "$sidecar/ssh-pi"
+          test -f "$sidecar/../slots/ssh/install-pi.sh"
           test -x "$sidecar/../slots/ssh/slot.sh"
           test -x "$sidecar/../slots/ssh/gh.sh"
           test -f "$sidecar/../slots/ssh/helper.sh"

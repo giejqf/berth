@@ -156,21 +156,34 @@ impl NewWorkflowForm {
             .is_none_or(|p| p != berth_slot::Placement::Inside.as_str())
     }
 
-    /// The agent it starts on: the pick, but Claude Code in a slot that runs
-    /// its agent inside (Codex runs only on this Mac, ADR 0038).
+    /// SSH follows the provider's agent choice. Other inside slots supply
+    /// Claude Code. Only local host slots can choose Codex (ADR 0038).
     fn agent(&self, cx: &App) -> Agent {
         if self.on_host(cx) {
             self.agent
         } else {
-            Agent::Claude
+            cx.global::<super::Berth>()
+                .provider
+                .provider
+                .new_agent(crate::backend::is_ssh(
+                    &self.state.read(cx).snapshot.repo.path,
+                ))
         }
     }
 
-    /// Why the workflow's agent couldn't start, and the fix: it would run on
-    /// this Mac, where its agent is signed out (or missing) or Node.js is.
+    /// Local slots need a working runtime and sign-in. SSH Pi only needs
+    /// the provider set up on this Mac.
     fn agent_blocked(&self, cx: &App) -> Option<(&'static str, AgentFix)> {
         if !self.on_host(cx) {
-            return None;
+            return if self.agent(cx) == Agent::Pi {
+                cx.global::<super::Berth>()
+                    .provider
+                    .provider
+                    .not_ready()
+                    .map(|why| (why, AgentFix::SetUpProvider))
+            } else {
+                None
+            };
         }
         let codex = &cx.global::<super::Berth>().codex;
         cx.try_global::<super::EnvGlobal>()?
@@ -966,8 +979,11 @@ impl Render for NewWorkflowForm {
         let host = self.on_host(cx);
         let picked = self.agent(cx);
         let berth = cx.global::<super::Berth>();
-        let first = berth.provider.provider.new_agent(host);
-        let agent_note = if crate::backend::is_ssh(&state.snapshot.repo.path) {
+        let remote = crate::backend::is_ssh(&state.snapshot.repo.path);
+        let first = berth.provider.provider.new_agent(host || remote);
+        let agent_note = if remote && first == Agent::Pi {
+            "on the SSH host, using this Mac’s model provider".to_owned()
+        } else if remote {
             "sign in on the host with ~/.berth/bin/claude auth login".to_owned()
         } else if !host {
             "this slot type runs its own agent, Claude Code".to_owned()
@@ -1019,7 +1035,11 @@ impl Render for NewWorkflowForm {
                     .p(px(2.))
                     .bg(t.raised)
                     .rounded(px(6.))
-                    .child(agent_tab("agent-claude", Agent::Claude, first.label()))
+                    .child(agent_tab(
+                        "agent-claude",
+                        if host { Agent::Claude } else { first },
+                        first.label(),
+                    ))
                     .child(agent_tab("agent-codex", Agent::Codex, "Codex")),
             );
         let blocked = self.agent_blocked(cx);

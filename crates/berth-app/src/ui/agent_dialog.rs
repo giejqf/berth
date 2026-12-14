@@ -129,12 +129,12 @@ fn on_codex(entry: &SlotEntry) -> bool {
     entry.facts.agent == berth_protocol::Agent::Codex
 }
 
-/// The slot's agent runs on the OpenAI-compatible API: it is on, and the
-/// agent runs on this Mac (an `inside` slot's signs in by itself); not
-/// Codex (`codex`), which runs on its own sign-in.
+/// Host agents and remote Pi use the configured model list. Codex and
+/// Claude Code inside a slot use their own sign-in.
 fn through_proxy(entry: &SlotEntry, codex: bool, cx: &App) -> bool {
     cx.global::<Berth>().provider.provider.is_openai()
-        && entry.slot.placement != berth_slot::Placement::Inside.as_str()
+        && (entry.facts.agent == Agent::Pi
+            || entry.slot.placement != berth_slot::Placement::Inside.as_str())
         && !codex
 }
 
@@ -309,7 +309,9 @@ impl AgentDialog {
         let was = entry.facts.agent;
         let inside = entry.slot.placement == berth_slot::Placement::Inside.as_str();
         let state = entry.workflow.as_ref().map(|w| w.state);
-        let locked = if inside {
+        let locked = if inside && was == Agent::Pi {
+            Some("Pi runs on the SSH host using the model provider on this Mac.")
+        } else if inside {
             Some("This slot runs its own agent, Claude Code, inside its environment.")
         } else if state.is_some_and(berth_core::WorkflowState::is_busy) {
             Some("The agent is working: switch once the round ends, or interrupt it.")
@@ -323,7 +325,11 @@ impl AgentDialog {
             slot_title: slot_title(entry),
             codex: was == Agent::Codex,
             was,
-            first: cx.global::<Berth>().provider.provider.new_agent(!inside),
+            first: if inside {
+                was
+            } else {
+                cx.global::<Berth>().provider.provider.new_agent(true)
+            },
             locked,
             claude: Choice::new(entry, false, default_model, cx),
             codex_choice: Choice::new(entry, true, default_model, cx),

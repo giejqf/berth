@@ -554,7 +554,9 @@ impl SettingsForm {
             (true, Agent::Claude | Agent::Codex) => {
                 "Claude Code still runs every agent on this Mac, on this API's models."
             }
-            (true, Agent::Pi) => "New conversations on this Mac run on Pi, with this API's models.",
+            (true, Agent::Pi) => {
+                "New conversations on this Mac and SSH hosts run on Pi with this API’s models."
+            }
         };
         let mut section = div()
             .flex()
@@ -1048,7 +1050,7 @@ impl SettingsForm {
             .child(div().ty(ty::META).text_color(t.text3).child(if claude {
                 "Berth hands Claude Code's requests to this API in its own terms, on this Mac; the key never leaves Berth. Agents in inside slots sign in by themselves."
             } else {
-                "Pi sends its requests to this API from this Mac; the key goes no further than Berth and Pi. Agents in inside slots run Claude Code, which signs in by itself."
+                "Pi runs on this Mac and in SSH workspaces. Remote Pi sends requests through SSH to this Mac, where the provider key stays."
             }));
         section
     }

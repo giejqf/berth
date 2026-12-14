@@ -20,6 +20,7 @@ use super::{AgentFix, Shared, ToastLevel, UiEvent, lock};
 
 pub(crate) struct Session {
     sidecar: Sidecar,
+    pi_relay: Option<berth_proxy::Proxy>,
 }
 
 impl Session {
@@ -54,10 +55,10 @@ impl Shared {
             let repo = core.store.repo(&slot.repo_id)?;
             (wf, slot, repo)
         };
-        // An `inside` slot's agent runs on its own sign-in; one on this Mac
-        // goes through the proxy under an OpenAI-compatible API (ADR 0023),
-        // or is Pi there (ADR 0033).
+        // SSH can run Pi through a session-specific relay. Claude Code
+        // still signs in independently in all inside slots.
         let host = slot.placement != Placement::Inside.as_str();
+        let remote = super::is_ssh(&repo.path);
         let provider = self.provider();
         // A conversation keeps the agent it started on; one New workflow
         // started on Codex has it from the start (ADR 0038).
@@ -65,7 +66,7 @@ impl Shared {
         let agent = if wf.claude_session_id.is_some() || stored == Agent::Codex {
             stored
         } else {
-            provider.new_agent(host)
+            provider.new_agent(host || remote)
         };
         let pi = agent == Agent::Pi;
         let codex = agent == Agent::Codex;
@@ -74,9 +75,9 @@ impl Shared {
                 "This conversation runs on Codex, which runs only for slots on this Mac. Start a new workflow here."
             ));
         }
-        if pi && !host {
+        if pi && !host && !remote {
             return Err(anyhow!(
-                "This conversation ran on Pi, which runs only for slots on this Mac. Start a new workflow here."
+                "This conversation ran on Pi, which needs a host or SSH slot. Start a new workflow here."
             ));
         }
         if pi && !provider.is_openai() {
@@ -128,11 +129,10 @@ impl Shared {
         }
         // Berth.app's first agent waits for the SDK and Claude Code to
         // download; Pi's and Codex's, for the SDK (the sidecar loads it).
-        let remote = super::is_ssh(&repo.path);
         if !remote {
             self.agent_installed(host && !pi && !codex).await?;
         }
-        if pi {
+        if pi && host {
             self.npm_installed(Bundle::Pi).await?;
         }
         let checkout = slot
@@ -140,8 +140,18 @@ impl Shared {
             .clone()
             .ok_or_else(|| anyhow!("the slot has no checkout yet"))?;
         let script = self.slot_script(&slot)?;
+        let pi_relay = if remote && pi {
+            let upstream = self.upstream(&provider).ok_or_else(|| anyhow!(
+                "Set the API URL and select a model in Settings › Model provider to run Pi over SSH."
+            ))?;
+            Some(berth_proxy::Proxy::start_pi(upstream).await?)
+        } else {
+            None
+        };
         let connectors = if remote {
-            super::ssh::check_auth(&script).await?;
+            if !pi {
+                super::ssh::check_auth(&script).await?;
+            }
             Vec::new()
         } else {
             self.enabled_connectors()
@@ -235,8 +245,14 @@ impl Shared {
             let (program, args) = super::SidecarLaunch::inside_args(&script.env.sidecar_bundle);
             script.exec_command(None, &program, &args)
         };
-        let (sidecar, events) = Sidecar::spawn(cmd)?;
-        let session = Arc::new(Session { sidecar });
+        let (sidecar, events) = if let Some(relay) = &pi_relay {
+            let mut cmd = cmd;
+            cmd.env("BERTH_PI_RELAY_PORT", relay.port().to_string());
+            Sidecar::spawn_with_bootstrap(cmd, relay.token())?
+        } else {
+            Sidecar::spawn(cmd)?
+        };
+        let session = Arc::new(Session { sidecar, pi_relay });
 
         let start = SessionStart {
             workflow_id: wf.id.clone(),
@@ -266,7 +282,10 @@ impl Shared {
                 // As the proxy goes: `/v1` for a bare host, an Azure
                 // resource's v1 API.
                 base_url: berth_proxy::Upstream {
-                    base_url: provider.base_url.clone(),
+                    base_url: session
+                        .pi_relay
+                        .as_ref()
+                        .map_or_else(|| provider.base_url.clone(), berth_proxy::Proxy::base_url),
                     ..berth_proxy::Upstream::default()
                 }
                 .endpoint(""),
@@ -348,6 +367,17 @@ impl Shared {
             });
         }
         taken
+    }
+
+    pub(super) fn restart_remote_pi(self: &Arc<Self>) {
+        let live: Vec<_> = lock(&self.sessions)
+            .iter()
+            .filter(|(_, session)| session.pi_relay.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in live {
+            self.restart_when_quiet(&id);
+        }
     }
 
     /// Claude Code signs in as another account: stop every session on this
@@ -1012,7 +1042,7 @@ impl Shared {
         });
         if let Some((wf, session, started)) = session {
             let provider = self.provider();
-            // Pi runs on the provider's models without the proxy (ADR 0033):
+            // Pi speaks the provider's API directly or over SSH (ADR 0041):
             // its model is the provider's, as at its start.
             let pi = self.core().store.workflow_agent(&wf).ok() == Some(Agent::Pi);
             let model = self.session_model(&provider, model.as_deref(), started.is_some() || pi)?;
