@@ -315,6 +315,8 @@ impl AgentDialog {
             Some("This slot runs its own agent, Claude Code, inside its environment.")
         } else if state.is_some_and(berth_core::WorkflowState::is_busy) {
             Some("The agent is working: switch once the round ends, or interrupt it.")
+        } else if entry.fleet.role != berth_core::FleetRole::None {
+            Some("Fleets run on Claude Code for now: end or leave the fleet to switch.")
         } else if state == Some(berth_core::WorkflowState::AwaitingAnswer) {
             Some("The agent waits on your answer: switch once you've answered.")
         } else {

@@ -8,6 +8,7 @@ use berth_protocol::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::error::{CoreError, Result};
+use crate::fleet::FleetRole;
 use crate::ids::{new_id, now_ms};
 use crate::model::{
     Branch, BranchState, ConnectorRow, Dropped, GhEntityRow, ManualStatus, MessagePeer, Node,
@@ -31,6 +32,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0013_workflow_from.sql"),
     include_str!("../migrations/0014_workflow_agent.sql"),
     include_str!("../migrations/0015_slot_codex.sql"),
+    include_str!("../migrations/0016_fleet.sql"),
 ];
 
 pub struct Store {
@@ -49,6 +51,11 @@ fn not_found(kind: &'static str, id: &str) -> CoreError {
         kind,
         id: id.to_owned(),
     }
+}
+
+/// The setting that says a stack owner's fleet is folded in the rail.
+fn fold_key(slot_id: &str) -> String {
+    format!("fleet_folded:{slot_id}")
 }
 
 fn u32_col(v: i64) -> u32 {
@@ -594,6 +601,96 @@ impl Store {
             params![slot_id, window_id],
         )?;
         Ok(())
+    }
+
+    /// What the slot is in a fleet (ADR 0043). One whose stack owner is gone
+    /// is in none.
+    pub fn fleet_role(&self, slot_id: &str) -> Result<FleetRole> {
+        let row: Option<(bool, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT s.fleet, o.id FROM slots s LEFT JOIN slots o ON o.id = s.owner_slot_id \
+                 AND o.fleet = 1 AND o.state != 'destroyed' WHERE s.id = ?1",
+                [slot_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((true, _)) => FleetRole::Owner,
+            Some((false, Some(owner))) => FleetRole::Managed(owner),
+            _ => FleetRole::None,
+        })
+    }
+
+    /// Set what the slot is in a fleet. One that stops being a stack owner
+    /// lets go of the slots it managed.
+    pub fn set_fleet_role(&self, slot_id: &str, role: &FleetRole) -> Result<()> {
+        self.conn.execute(
+            "UPDATE slots SET fleet = ?2, owner_slot_id = ?3 WHERE id = ?1",
+            params![slot_id, role.is_owner(), role.owner()],
+        )?;
+        if !role.is_owner() {
+            self.conn.execute(
+                "UPDATE slots SET owner_slot_id = NULL WHERE owner_slot_id = ?1",
+                [slot_id],
+            )?;
+            self.fold_fleet(slot_id, false)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the user folded this stack owner's fleet in the rail.
+    pub fn fleet_folded(&self, slot_id: &str) -> Result<bool> {
+        Ok(self.setting(&fold_key(slot_id))?.is_some())
+    }
+
+    /// Fold this stack owner's fleet in the rail, or open it.
+    pub fn fold_fleet(&self, slot_id: &str, folded: bool) -> Result<()> {
+        if folded {
+            self.set_setting(&fold_key(slot_id), "1")
+        } else {
+            self.delete_setting(&fold_key(slot_id))
+        }
+    }
+
+    /// What the workflow's conversation was last told of its slot's part in
+    /// a fleet ([`crate::fleet::Standing::key`]).
+    pub fn fleet_told(&self, workflow_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT fleet_told FROM workflows WHERE id = ?1",
+                [workflow_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_fleet_told(&self, workflow_id: &str, told: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workflows SET fleet_told = ?2 WHERE id = ?1",
+            params![workflow_id, told],
+        )?;
+        Ok(())
+    }
+
+    /// A rewind may have dropped what the conversation was told of its part
+    /// in a fleet: its next session says it again.
+    pub(crate) fn forget_fleet_told(&self, workflow_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workflows SET fleet_told = '' WHERE id = ?1 AND fleet_told IS NOT NULL",
+            [workflow_id],
+        )?;
+        Ok(())
+    }
+
+    /// The live slots a stack owner manages, by number.
+    pub fn managed_slots(&self, owner_slot_id: &str) -> Result<Vec<Slot>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SLOT_COLS} FROM slots WHERE owner_slot_id = ?1 AND state != 'destroyed' ORDER BY number"
+        ))?;
+        collect(stmt.query_map([owner_slot_id], slot_row)?, finish_slot)
     }
 
     /// Every slot of window `from` goes to window `into`.
@@ -1338,6 +1435,47 @@ impl Store {
         collect(stmt.query_map([message_id], node_row)?, finish_node)
     }
 
+    /// The question or review `ask_id` in the workflow's own flow.
+    pub fn ask_node(&self, workflow_id: &str, ask_id: &str) -> Result<Option<Node>> {
+        Ok(match self.question_node(workflow_id, ask_id)? {
+            Some(node) => Some(node),
+            None => self.review_node(workflow_id, ask_id)?,
+        })
+    }
+
+    /// The workflow's own questions and reviews that stand at `status` with
+    /// its stack owner (ADR 0043).
+    pub fn routed_asks(
+        &self,
+        workflow_id: &str,
+        status: berth_protocol::RoutedStatus,
+    ) -> Result<Vec<Node>> {
+        let nodes = self.nodes_where(
+            workflow_id,
+            "kind IN ('question', 'review') AND json_extract(payload_json, '$.routed') IS NOT NULL",
+        )?;
+        Ok(nodes
+            .into_iter()
+            .filter(|n| match &n.payload {
+                NodePayload::Question(q) => q.routed.as_ref().is_some_and(|r| r.status == status),
+                NodePayload::Review(r) => r.routed.as_ref().is_some_and(|r| r.status == status),
+                _ => false,
+            })
+            .collect())
+    }
+
+    /// What managed slots sent up, in a stack owner's flow.
+    pub fn fleet_nodes(&self, workflow_id: &str) -> Result<Vec<Node>> {
+        self.nodes_where(workflow_id, "kind = 'fleet'")
+    }
+
+    fn nodes_where(&self, workflow_id: &str, clause: &'static str) -> Result<Vec<Node>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {NODE_COLS} FROM nodes WHERE workflow_id = ?1 AND {clause} ORDER BY seq"
+        ))?;
+        collect(stmt.query_map([workflow_id], node_row)?, finish_node)
+    }
+
     /// What the slot rail says about a workflow without loading its flow.
     pub fn workflow_facts(&self, workflow_id: &str) -> Result<WorkflowFacts> {
         let question_at: Option<i64> = self
@@ -1365,16 +1503,22 @@ impl Store {
             |r| r.get(0),
         )?;
         // The later of the last summary and the last reply, in flow order.
-        let last: Option<(String, i64)> = self
+        let last: Option<(String, i64, bool)> = self
             .conn
             .query_row(
-                "SELECT kind, created_at FROM nodes WHERE workflow_id = ?1 \
+                "SELECT kind, created_at, EXISTS (SELECT 1 FROM nodes p \
+                   WHERE p.workflow_id = n.workflow_id AND p.round_id = n.round_id \
+                   AND p.kind = 'prompt' \
+                   AND NOT COALESCE(json_extract(p.payload_json, '$.decision'), 0)) \
+                 FROM nodes n WHERE workflow_id = ?1 \
                  AND kind IN ('summary', 'reply') ORDER BY seq DESC LIMIT 1",
                 [workflow_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let reply_at = last.and_then(|(kind, at)| (kind == "reply").then_some(at));
+        let reply = last.filter(|(kind, ..)| kind == "reply");
+        let reply_at = reply.as_ref().map(|(_, at, _)| *at);
+        let reply_to_user = reply.is_some_and(|(.., to_user)| to_user);
         let outcome: Option<String> = self
             .conn
             .query_row(
@@ -1457,11 +1601,22 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Asks of its own, and copies of the slots' it manages (ADR 0043).
+        let (with_owner, raised): (bool, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(kind != 'fleet' AND at = 'with_owner'), 0) > 0, \
+             COALESCE(SUM(at = 'raised'), 0) FROM ( \
+               SELECT kind, json_extract(payload_json, CASE kind WHEN 'fleet' \
+                 THEN '$.item.payload.routed.status' ELSE '$.routed.status' END) AS at \
+               FROM nodes WHERE workflow_id = ?1 AND kind IN ('question', 'review', 'fleet'))",
+            [workflow_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         Ok(WorkflowFacts {
             question_at,
             review: review.map(|(at, n)| (at, usize::try_from(n).unwrap_or(0))),
             summary_at,
             reply_at,
+            reply_to_user,
             outcome,
             held_message,
             rounds: usize::try_from(rounds).unwrap_or(0),
@@ -1470,6 +1625,8 @@ impl Store {
             from_workflow,
             peers,
             agent: berth_protocol::Agent::parse(&agent),
+            with_owner,
+            raised: usize::try_from(raised).unwrap_or(0),
         })
     }
 

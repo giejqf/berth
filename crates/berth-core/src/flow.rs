@@ -290,6 +290,7 @@ mod tests {
                         text: "go".into(),
                         review_comments: vec![],
                         attachments: vec![],
+                        decision: false,
                     }),
                 ),
                 node(2, None, spawn("a")),

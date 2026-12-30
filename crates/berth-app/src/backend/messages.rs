@@ -6,9 +6,15 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use berth_core::messages::{self, Delivery};
-use berth_core::{Engine, MessagePolicy, Recipient, Sender, Slot, Workflow, WorkflowState};
-use berth_protocol::{AppToSidecar, SessionTurn, SlotMessageRequest, SlotMessageSent};
+use berth_core::{
+    Engine, MessagePolicy, Recipient, Sender, Slot, SlotState, Standing, Workflow, WorkflowState,
+    fleet,
+};
+use berth_protocol::{
+    AppToSidecar, RoutedStatus, SessionTurn, SlotMessageRequest, SlotMessageSent,
+};
 
+use super::fleet::with_workflows;
 use super::{Shared, lock};
 
 impl Shared {
@@ -42,34 +48,48 @@ impl Shared {
         from: &str,
         request: &SlotMessageRequest,
     ) -> Result<Result<String, String>> {
-        // A session that started before Settings turned messages off still
-        // has the tool (ADR 0032).
         let policy = self.agent_limits().messages;
-        if !policy.allows() {
-            return Ok(Err(berth_core::policy::MESSAGES_OFF.to_owned()));
-        }
-        let (sender, from_slot, slots) = {
+        let (sender, from_slot, standing, slots) = {
             let core = self.core();
             let wf = core.store.workflow(from)?;
             let slot = core.store.slot(&wf.slot_id)?;
-            let slots: Vec<(Slot, Option<Workflow>)> = core
-                .store
-                .live_slots(&slot.repo_id)?
-                .into_iter()
-                .map(|s| {
-                    let w = core.store.workflows_for_slot(&s.id)?.pop();
-                    Ok((s, w))
-                })
-                .collect::<Result<_>>()?;
-            (wf, slot, slots)
+            let agent = core.store.workflow_agent(from)?;
+            let standing = fleet::standing(&core.store, &slot.id, agent)?;
+            let mut slots = with_workflows(&core.store, core.store.live_slots(&slot.repo_id)?)?;
+            // Without messages between slots, only its fleet's are there
+            // (ADR 0043).
+            if !policy.allows() {
+                slots.retain(|(s, _)| standing.knows(&s.id));
+            }
+            (wf, slot, standing, slots)
         };
+        // A session that started before Settings turned messages off still
+        // has the tool (ADR 0032).
+        if !policy.allows() && standing == Standing::None {
+            return Ok(Err(berth_core::policy::MESSAGES_OFF.to_owned()));
+        }
         let (to_slot, to) = match messages::find_slot(&slots, &sender.slot_id, &request.to) {
             Ok((s, w)) => (s.clone(), w.clone()),
             Err(why) => return Ok(Err(why)),
         };
+        // Between a stack owner and its slots nothing holds a message back.
+        let kin = standing.knows(&to_slot.id);
+        let owns = kin && matches!(standing, Standing::Owner { .. });
+        let to = if owns {
+            match self.ready_for_owner(&to_slot, &to).await? {
+                Ok(to) => to,
+                Err(why) => return Ok(Err(why)),
+            }
+        } else {
+            to
+        };
         let to_name = messages::slot_name(&to_slot, Some(&to));
         let from_name = messages::slot_name(&from_slot, Some(&sender));
-        let hop = Engine::message_hop(&self.core().store, from)?;
+        let (hop, policy) = if kin {
+            (0, MessagePolicy::Always)
+        } else {
+            (Engine::message_hop(&self.core().store, from)?, policy)
+        };
         let live = lock(&self.sessions).contains_key(&to.id);
         let mut delivery = messages::plan(to.state, to_slot.state, hop, live, policy);
         // Waking an idle agent may need its session started first; if it
@@ -88,6 +108,7 @@ impl Shared {
                     workflow: &sender,
                     name: &from_name,
                     branch: &from_slot.branch,
+                    stack_owner: owns,
                 },
                 &Recipient {
                     workflow: &to,
@@ -105,7 +126,40 @@ impl Shared {
         self.emit_workflow(&to.id);
         self.emit_slots(&to_slot.repo_id);
         let waits = to.state == WorkflowState::AwaitingAnswer;
-        Ok(Ok(messages::sent_text(&to_name, &delivery, waits)))
+        Ok(Ok(match &delivery {
+            // Berth delivers it, not the user (`Shared::catch_up_soon`).
+            Delivery::Hold(why) if owns => fleet::later_text(to_slot.number, why),
+            _ => messages::sent_text(&to_name, &delivery, waits),
+        }))
+    }
+
+    /// A slot its stack owner writes to, as it can take the message: a
+    /// closed workflow goes on. `Ok(Err(why))` when nothing would come of it.
+    async fn ready_for_owner(
+        self: &Arc<Self>,
+        slot: &Slot,
+        to: &Workflow,
+    ) -> Result<Result<Workflow, String>> {
+        let n = slot.number;
+        if slot.state == SlotState::Failed {
+            let why = slot.state_detail.as_deref().unwrap_or("it failed");
+            return Ok(Err(format!(
+                "Slot {n} failed and has no agent to read it: {why}"
+            )));
+        }
+        let asks = self
+            .core()
+            .store
+            .routed_asks(&to.id, RoutedStatus::WithOwner)?;
+        if !asks.is_empty() {
+            return Ok(Err(fleet::answer_first(n)));
+        }
+        if let Err(e) = self.continue_closed(&to.id).await {
+            return Ok(Err(format!(
+                "Slot {n}'s workflow is closed and can't go on: {e:#}"
+            )));
+        }
+        Ok(Ok(self.core().store.workflow(&to.id)?))
     }
 
     /// The user sends a held message on to its agent: into its round, or one
@@ -158,7 +212,7 @@ impl Shared {
     }
 
     /// Both flows that show message `message_id`, and the rail.
-    fn refresh_message(&self, message_id: &str, workflow_id: &str) {
+    pub(super) fn refresh_message(&self, message_id: &str, workflow_id: &str) {
         let flows: Vec<String> = self
             .core()
             .store

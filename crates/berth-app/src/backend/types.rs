@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use berth_core::activity::RoundActivity;
 use berth_core::transcript::TranscriptEntry;
-use berth_core::{Repo, ReviewCommentRow, Slot, ViewedFile, Workflow, WorkflowFacts, WorkflowView};
+use berth_core::{
+    FleetRole, FleetView, Repo, ReviewCommentRow, Slot, ViewedFile, Workflow, WorkflowFacts,
+    WorkflowView,
+};
 use berth_git::DiffStats;
 use berth_protocol::{
     DiffPreset, DiffSide, Effort, FindingAction, FollowUp, ModelChoice, Origin, OriginKind,
@@ -118,6 +121,29 @@ pub enum Command {
     DismissMessage {
         workflow_id: String,
         message_id: String,
+    },
+    /// Change a slot's part in a fleet (ADR 0043).
+    ChangeFleet {
+        slot_id: String,
+        change: FleetChange,
+    },
+    /// Fold these stack owners' fleets in the rail, or open them.
+    FoldFleets {
+        slot_ids: Vec<String>,
+        folded: bool,
+    },
+    /// Take a question or review of this workflow over from its stack owner:
+    /// the user answers it.
+    TakeOverAsk {
+        workflow_id: String,
+        ask_id: String,
+    },
+    /// Decide what the stack owner raised about this workflow's question or
+    /// review: `None` keeps its suggestion.
+    DecideRaised {
+        workflow_id: String,
+        ask_id: String,
+        decision: Option<berth_core::AskAnswer>,
     },
     DestroySlot {
         slot_id: String,
@@ -265,6 +291,8 @@ impl Command {
             | Self::StopTask { workflow_id, .. }
             | Self::SetStatus { workflow_id, .. }
             | Self::ReleaseMessage { workflow_id, .. }
+            | Self::TakeOverAsk { workflow_id, .. }
+            | Self::DecideRaised { workflow_id, .. }
             | Self::DismissMessage { workflow_id, .. } => Some(workflow_id),
             _ => None,
         }
@@ -287,6 +315,20 @@ pub struct NewWorkflow {
     /// Codex runs it (ADR 0038); `None` is Settings' default agent, or for
     /// a follow-up or a requested slot, its source's when that is Codex.
     pub agent: Option<berth_protocol::Agent>,
+    /// The slot's part in a fleet (ADR 0043). `None`: a new slot has none, a
+    /// reused one keeps its own.
+    pub role: Option<FleetRole>,
+}
+
+/// What the user does with a slot's part in a fleet (ADR 0043).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FleetChange {
+    /// It becomes a stack owner.
+    Own,
+    /// It joins the fleet of this stack owner (its slot id).
+    Join(String),
+    /// It leaves its fleet; a stack owner's ends.
+    Leave,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -396,6 +438,10 @@ pub struct SlotEntry {
     pub workflow: Option<Workflow>,
     /// What the rail says about that workflow.
     pub facts: WorkflowFacts,
+    /// Its part in a fleet, and the other slots of it (ADR 0043).
+    pub fleet: FleetView,
+    /// The rail shows this stack owner's fleet as its row alone.
+    pub folded: bool,
 }
 
 /// What to open from the history.

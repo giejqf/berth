@@ -2,9 +2,10 @@
 
 use std::fmt::Write as _;
 
+use crate::fleet::Standing;
 use berth_protocol::{
-    DiffPreset, FindingAction, FollowUp, Handover, MessageDirection, NodePayload, Origin,
-    OriginKind, Prompt, Reopened, Review, ReviewComment,
+    AnsweredBy, DiffPreset, FindingAction, FleetItem, FollowUp, Handover, MessageDirection,
+    NodePayload, Origin, OriginKind, Prompt, Reopened, Review, ReviewComment, Routed, RoutedStatus,
 };
 
 /// Serialize a Prompt as the next user turn, with review comments grouped by preset:
@@ -136,11 +137,18 @@ pub fn handover_note(h: &Handover, before: &[crate::Node]) -> String {
                 clip(&d.rationale)
             ),
             NodePayload::Question(q) => match &q.answer {
-                Some(a) => format!(
-                    "{from} asked: {}\nThe user answered: {}",
-                    clip(&q.question),
-                    clip(a)
-                ),
+                Some(a) => {
+                    let mut t = format!(
+                        "{from} asked: {}\n{} answered: {}",
+                        clip(&q.question),
+                        answered_by(q.routed.as_ref()),
+                        clip(a)
+                    );
+                    if let Some(d) = q.routed.as_ref().and_then(|r| r.decision.as_deref()) {
+                        let _ = write!(t, "\nThe user decided otherwise later: {}", clip(d));
+                    }
+                    t
+                }
                 None => format!("{from} asked: {}", clip(&q.question)),
             },
             NodePayload::Summary(s) => {
@@ -189,6 +197,29 @@ pub fn handover_note(h: &Handover, before: &[crate::Node]) -> String {
                     format!("{} told {from}: {}", m.peer_name, clip(&m.text))
                 }
             },
+            // What the slots it managed sent up (ADR 0043).
+            NodePayload::Fleet(f) => match &f.item {
+                FleetItem::Question(q) => match &q.answer {
+                    Some(a) => format!(
+                        "{} asked {from}: {}\n{} answered: {}",
+                        f.peer_name,
+                        clip(&q.question),
+                        answered_by(q.routed.as_ref()),
+                        clip(a)
+                    ),
+                    None => format!("{} asked {from}: {}", f.peer_name, clip(&q.question)),
+                },
+                FleetItem::Review(r) => {
+                    format!(
+                        "{} showed {from} {}",
+                        f.peer_name,
+                        crate::fleet::review_line(r)
+                    )
+                }
+                FleetItem::Report(r) => {
+                    format!("{} reported to {from}: {}", f.peer_name, clip(&r.text))
+                }
+            },
             NodePayload::Artifact(a) => {
                 format!("{from} showed the user a file: {}", clip(&a.title))
             }
@@ -223,6 +254,14 @@ pub fn handover_note(h: &Handover, before: &[crate::Node]) -> String {
     }
     note.push(')');
     note
+}
+
+/// Who answered a question, by where it stood with a stack owner.
+fn answered_by(routed: Option<&Routed>) -> &'static str {
+    match routed.map(|r| r.status) {
+        None | Some(RoutedStatus::Returned) => "The user",
+        Some(_) => "The stack owner",
+    }
 }
 
 /// The first turn of a workflow, built from its Origin.
@@ -302,6 +341,31 @@ pub fn session_context(ctx: &SessionContext<'_>) -> String {
         ctx.origin.kind.label(),
         ctx.origin.title
     );
+    match ctx.fleet {
+        Standing::None => {}
+        Standing::Owner { managed, .. } if managed.is_empty() => {
+            let _ = writeln!(
+                out,
+                "- You are the stack owner of a fleet. You manage no other slot yet: start them with \
+                 `request_slot`."
+            );
+        }
+        Standing::Owner { managed, .. } => {
+            let _ = writeln!(
+                out,
+                "- You are the stack owner of a fleet. The slots you manage:"
+            );
+            for s in managed {
+                let _ = writeln!(out, "  - {s}");
+            }
+        }
+        Standing::Managed { owner, .. } => {
+            let _ = writeln!(
+                out,
+                "- This slot is part of a fleet. Your stack owner is the agent in {owner}."
+            );
+        }
+    }
     if !ctx.other_slots.is_empty() {
         let _ = writeln!(
             out,
@@ -338,7 +402,10 @@ pub struct SessionContext<'a> {
     pub slot_exec: Option<&'a str>,
     /// The repo's other slots when the session starts, one line each
     /// (`messages::slot_line`: "Slot 2: \"Build the API\" (branch `berth/api`)").
+    /// Those of its fleet are in `fleet`.
     pub other_slots: &'a [String],
+    /// The slot's part in a fleet (ADR 0043).
+    pub fleet: &'a Standing,
 }
 
 /// Origin for "Create slot from this" on a follow-up.
@@ -357,10 +424,11 @@ pub fn follow_up_origin(follow_up: &FollowUp) -> Origin {
 /// How to deliver an answer when the question's tool call no longer exists
 /// (the sidecar restarted while it was pending).
 #[must_use]
-pub fn answer_as_turn(question: &str, answer: &str) -> String {
+pub fn answer_as_turn(question: &str, answer: &str, by: AnsweredBy) -> String {
     format!(
-        "Earlier you asked: \"{}\"\nMy answer: {}",
+        "Earlier you asked: \"{}\"\n{}: {}",
         question.trim(),
+        crate::fleet::answer_lead(by),
         answer.trim()
     )
 }
@@ -402,9 +470,16 @@ pub fn review_decisions(review: &Review) -> String {
 /// How to deliver review decisions when the `present_review` call no longer
 /// exists (the sidecar restarted while it was pending).
 #[must_use]
-pub fn review_as_turn(review: &Review) -> String {
+pub fn review_as_turn(review: &Review, by: AnsweredBy) -> String {
+    let whose = match by {
+        AnsweredBy::User => "My decisions",
+        AnsweredBy::Owner => "The stack owner's decisions",
+        AnsweredBy::Suggestion => {
+            "What the stack owner suggests, to go on with (the user may still decide otherwise)"
+        }
+    };
     format!(
-        "Earlier you presented code review findings. My decisions:\n{}",
+        "Earlier you presented code review findings. {whose}:\n{}",
         review_decisions(review)
     )
 }
@@ -465,6 +540,7 @@ mod tests {
                     body: "ok".into(),
                 },
             ],
+            decision: false,
         };
         assert_eq!(
             serialize_prompt(&p),
@@ -476,6 +552,7 @@ mod tests {
                 text: "plain".into(),
                 review_comments: vec![],
                 attachments: vec![],
+                decision: false,
             }),
             "plain"
         );
@@ -495,6 +572,7 @@ mod tests {
                 stored: None,
                 thumbnail: None,
             }],
+            decision: false,
         };
         assert_eq!(
             serialize_prompt(&p),
@@ -540,6 +618,7 @@ mod tests {
             reused,
             slot_exec: None,
             other_slots: &[],
+            fleet: &Standing::None,
         };
         let fresh = session_context(&ctx(false));
         assert!(fresh.contains("Work on branch `berth/fix` (based on `main`)."));
@@ -555,6 +634,28 @@ mod tests {
                 "by number or name):\n  - Slot 2: \"Build the API\" (branch `berth/api`)\n"
             ),
             "{with}"
+        );
+        let owner = session_context(&SessionContext {
+            fleet: &Standing::Owner {
+                ids: vec!["s2".into()],
+                managed: others.to_vec(),
+            },
+            ..ctx(false)
+        });
+        assert!(
+            owner.contains("The slots you manage:\n  - Slot 2: \"Build the API\""),
+            "{owner}"
+        );
+        let managed = session_context(&SessionContext {
+            fleet: &Standing::Managed {
+                id: "s2".into(),
+                owner: others[0].clone(),
+            },
+            ..ctx(false)
+        });
+        assert!(
+            managed.contains("Your stack owner is the agent in Slot 2: \"Build the API\""),
+            "{managed}"
         );
         let reused = session_context(&ctx(true));
         assert!(reused.contains("This slot is reused"));
@@ -607,6 +708,7 @@ mod tests {
                 ),
             ],
             answered_at: None,
+            routed: None,
         };
         assert_eq!(
             review_decisions(&review),
@@ -615,7 +717,7 @@ mod tests {
              3. [low] Magic number: my call: make it a setting"
         );
         assert!(
-            review_as_turn(&review)
+            review_as_turn(&review, AnsweredBy::User)
                 .starts_with("Earlier you presented code review findings. My decisions:\n1. ")
         );
     }

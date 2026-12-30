@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
 use berth_core::ids::{new_id, now_ms, short};
-use berth_core::{Engine, Slot, SlotState, SnapshotKind, Workflow, paths, prompt};
+use berth_core::{
+    Effect, Engine, FleetRole, Slot, SlotState, SnapshotKind, Workflow, paths, prompt,
+};
 use berth_gh::{ListState, ReviewCommentInput, ReviewSide};
 use berth_git::SnapshotIndex;
 use berth_protocol::{
@@ -355,10 +357,15 @@ impl Shared {
             codex_model: None,
             codex_effort: None,
         };
-        let agent = self.starting_agent(req, &slot.placement, &repo_path);
+        let role = req.role.clone().unwrap_or_default();
+        let agent = self.starting_agent(req, &role, &slot.placement, &repo_path);
+        self.check_role(&role, agent, &slot, &repo_path)?;
         let wf = {
             let core = self.core();
             core.store.insert_slot(&mut slot)?;
+            if role != FleetRole::None {
+                core.store.set_fleet_role(&slot.id, &role)?;
+            }
             // In the window that asked for it, else the repo's first.
             let window = match &req.window_id {
                 Some(w) => w.clone(),
@@ -385,12 +392,22 @@ impl Shared {
     /// picked, else a follow-up's or requested slot's source's when that is
     /// Codex, else Settings' default. Codex runs only in slots on this Mac.
     /// SSH follows the provider's agent choice even before its first turn.
-    fn starting_agent(&self, req: &NewWorkflow, placement: &str, repo: &Path) -> Agent {
+    /// A slot of a fleet starts on Claude Code unless one was picked (ADR 0043).
+    fn starting_agent(
+        &self,
+        req: &NewWorkflow,
+        role: &FleetRole,
+        placement: &str,
+        repo: &Path,
+    ) -> Agent {
         if placement == Placement::Inside.as_str() {
             return self.provider().new_agent(super::is_ssh(repo));
         }
         if let Some(agent) = req.agent {
             return agent;
+        }
+        if *role != FleetRole::None {
+            return Agent::Claude;
         }
         let source = req
             .from_workflow
@@ -400,6 +417,24 @@ impl Shared {
             return Agent::Codex;
         }
         self.default_agent()
+    }
+
+    /// Whether a new workflow whose slot has part `role` in a fleet can start
+    /// on `agent` (ADR 0043).
+    fn check_role(&self, role: &FleetRole, agent: Agent, slot: &Slot, repo: &Path) -> Result<()> {
+        if *role == FleetRole::None {
+            return Ok(());
+        }
+        let host = slot.placement != Placement::Inside.as_str();
+        let runs = match agent {
+            Agent::Codex => agent,
+            _ => self.provider().new_agent(host || super::is_ssh(repo)),
+        };
+        if berth_core::fleet::supports(runs) {
+            Ok(())
+        } else {
+            Err(anyhow!(berth_core::fleet::unsupported(runs)))
+        }
     }
 
     /// The repository's next slot defaults to the type its last one was made
@@ -456,6 +491,17 @@ impl Shared {
             Ok(())
         };
         check_source(latest.as_ref())?;
+        // The slot keeps its part in a fleet, unless New workflow says
+        // whether it is a stack owner; a managed one stays managed.
+        let was = self.core().store.fleet_role(slot_id)?;
+        let role = match &req.role {
+            Some(role) if was.owner().is_none() => role.clone(),
+            _ => was.clone(),
+        };
+        let agent = self.starting_agent(req, &role, &slot.placement, &repo_path);
+        if role != was {
+            self.check_role(&role, agent, &slot, &repo_path)?;
+        }
         let closes = slot
             .reuse(latest.as_ref())
             .map_err(|blocked| anyhow!(blocked.reason()))?;
@@ -475,7 +521,6 @@ impl Shared {
         // Record the branch the checkout is on now; earlier work may have moved it.
         self.refresh_branch(&slot).await?;
         let origin = self.enrich_origin(&repo_path, req.origin.clone()).await;
-        let agent = self.starting_agent(req, &slot.placement, &repo_path);
         let (wf, slot) = {
             let core = self.core();
             // Recheck after the asynchronous branch read, under the same lock as creation.
@@ -489,8 +534,14 @@ impl Shared {
             if agent != Agent::Claude {
                 core.store.set_workflow_agent(&wf.id, agent)?;
             }
+            if role != was {
+                core.store.set_fleet_role(slot_id, &role)?;
+            }
             (wf, core.store.slot(slot_id)?)
         };
+        if role != was {
+            self.restart_for_fleet(&req.repo_id);
+        }
         self.link_origin(&req.repo_id, &wf.id, &origin).await;
         self.emit_slots(&req.repo_id);
         self.emit_workflow(&wf.id);
@@ -544,6 +595,7 @@ impl Shared {
                 }
                 self.emit_slots(&slot.repo_id);
                 self.emit_workflow(&wf.id);
+                self.report_failed(&wf.id, &message);
                 return Err(anyhow!(message));
             }
         }
@@ -601,7 +653,13 @@ impl Shared {
                 engine.sidecar_exited(store, &wf.id, Some(&message))
             };
             match fx {
-                Ok(fx) => self.run_effects(&wf.id, fx),
+                Ok(fx) => {
+                    // A round that had begun reports its failure itself.
+                    if !fx.iter().any(|e| matches!(e, Effect::ReportToOwner { .. })) {
+                        self.report_failed(&wf.id, &message);
+                    }
+                    self.run_effects(&wf.id, fx);
+                }
                 Err(e) => tracing::error!(error = %e, "settling a failed start"),
             }
             self.emit_workflow(&wf.id);
@@ -632,6 +690,7 @@ impl Shared {
         }))?;
         self.emit_workflow(&wf.id);
         self.emit_slots(&slot.repo_id);
+        self.catch_up_soon(&wf.id);
         Ok(())
     }
 
@@ -672,6 +731,7 @@ impl Shared {
             match &result {
                 Ok(()) => {
                     store.transition_slot(slot_id, SlotState::Destroyed, None)?;
+                    store.fold_fleet(slot_id, false)?;
                     let _ = std::fs::remove_dir_all(paths::slot_state_dir(slot_id));
                 }
                 Err(e) => {
@@ -697,9 +757,15 @@ impl Shared {
             self.run_effects(&wf, fx);
         }
         self.emit_slots(&slot.repo_id);
-        if let Some(wf) = active {
+        if let Some(wf) = &active {
             self.emit_workflow(&wf.id);
+            // Its stack owner would wait for a report that never comes.
+            if wf.state.is_busy() || wf.state == berth_core::WorkflowState::AwaitingAnswer {
+                self.report_failed(&wf.id, "the user destroyed the slot before it finished.");
+            }
         }
+        // The slots a destroyed stack owner managed are the user's again.
+        self.restart_for_fleet(&slot.repo_id);
         result.map(|()| {
             self.toast(
                 Some(slot.repo_id.clone()),
@@ -709,26 +775,63 @@ impl Shared {
         })
     }
 
+    /// A stack owner's `request_slot`: the slot is made and managed by it at
+    /// once, without the user (ADR 0043). One that can't be made is a tool
+    /// error, and a toast.
+    pub(super) async fn start_managed(self: Arc<Self>, workflow_id: String, request: SlotRequest) {
+        if let Err(e) = self.make_requested_slot(&workflow_id, &request, true).await {
+            let repo = self.repo_of_workflow(&workflow_id).ok();
+            self.toast(
+                repo,
+                ToastLevel::Error,
+                format!("The stack owner's slot \"{}\": {e:#}", request.name),
+            );
+        }
+    }
+
     pub(super) async fn resolve_slot_request(
         self: &Arc<Self>,
         workflow_id: &str,
         request: SlotRequest,
         approved: bool,
     ) -> Result<()> {
+        if approved {
+            return self.make_requested_slot(workflow_id, &request, false).await;
+        }
         let session = lock(&self.sessions).get(workflow_id).cloned();
-        let reply = |slot_id: Option<String>| {
+        if let Some(s) = session {
+            let _ = s.send(AppToSidecar::SlotRequestResolved(SlotRequestResolved {
+                request_id: request.request_id,
+                approved: false,
+                slot_id: None,
+                number: None,
+                error: None,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Make the slot workflow `workflow_id`'s agent asked for, managed by it
+    /// or not, and tell the agent as soon as it exists; then provision it.
+    async fn make_requested_slot(
+        self: &Arc<Self>,
+        workflow_id: &str,
+        request: &SlotRequest,
+        managed: bool,
+    ) -> Result<()> {
+        let session = lock(&self.sessions).get(workflow_id).cloned();
+        let reply = |made: std::result::Result<&Slot, String>| {
             if let Some(s) = &session {
+                let slot = made.as_ref().ok();
                 let _ = s.send(AppToSidecar::SlotRequestResolved(SlotRequestResolved {
                     request_id: request.request_id.clone(),
-                    approved: slot_id.is_some(),
-                    slot_id,
+                    approved: slot.is_some(),
+                    slot_id: slot.map(|s| s.id.clone()),
+                    number: slot.map(|s| s.number),
+                    error: made.err(),
                 }));
             }
         };
-        if !approved {
-            reply(None);
-            return Ok(());
-        }
         // The agent may have stopped waiting (interrupted, or its session
         // ended): it was told no, so nothing is made.
         let waiting = session.is_some()
@@ -739,12 +842,13 @@ impl Shared {
             ));
         }
         let repo_id = self.repo_of_workflow(workflow_id)?;
-        let origin = self.slot_request_origin(workflow_id, &request)?;
+        let origin = self.slot_request_origin(workflow_id, request)?;
         // The agent's new slot opens beside its own.
-        let window_id = {
+        let (owner, window_id) = {
             let core = self.core();
-            core.store
-                .slot_window(&core.store.workflow(workflow_id)?.slot_id)?
+            let slot_id = core.store.workflow(workflow_id)?.slot_id;
+            let window_id = core.store.slot_window(&slot_id)?;
+            (slot_id, window_id)
         };
         match self
             .prepare_workflow(&NewWorkflow {
@@ -754,16 +858,20 @@ impl Shared {
                 window_id,
                 origin,
                 from_workflow: Some(workflow_id.to_owned()),
-                agent: None,
+                agent: managed.then_some(Agent::Claude),
+                role: managed.then_some(FleetRole::Managed(owner)),
             })
             .await
         {
             Ok((wf, slot)) => {
-                reply(Some(slot.id.clone()));
+                if managed {
+                    self.knows_its_slots(workflow_id);
+                }
+                reply(Ok(&slot));
                 self.provision(&wf).await
             }
             Err(e) => {
-                reply(None);
+                reply(Err(format!("{e:#}")));
                 Err(e)
             }
         }

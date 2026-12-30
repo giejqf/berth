@@ -31,6 +31,8 @@ fn start() -> AppToSidecar {
         max_subagents: None,
         agent: Default::default(),
         pi: None,
+        fleet: None,
+        fleet_news: None,
     })
 }
 

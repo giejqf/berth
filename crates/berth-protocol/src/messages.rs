@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::nodes::{BranchStatus, Decision, Outcome, Reply, Summary};
-use crate::tools::FindingInput;
+use crate::tools::{AnswerSlotInput, FindingInput};
 
 /// A connector skill installed into the slot (§8.2); mentioned in the system prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -56,6 +56,16 @@ pub struct SessionStart {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub max_subagents: Option<u32>,
+    /// The slot's part in a fleet, if it has one (ADR 0043).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fleet: Option<FleetPart>,
+    /// The slot's part in a fleet changed since this conversation was last
+    /// told: what it is now. Claude Code keeps a conversation's first system
+    /// prompt, so the next turn says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fleet_news: Option<String>,
     /// Which agent runs the session (ADR 0033, ADR 0038).
     #[serde(default)]
     pub agent: Agent,
@@ -64,6 +74,27 @@ pub struct SessionStart {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub pi: Option<PiProvider>,
+}
+
+/// What a slot is in a fleet (ADR 0043): the stack owner, who starts and
+/// manages the others, or one of the slots it manages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetPart {
+    Owner,
+    Managed,
+}
+
+/// Whose an answer to a managed slot's question is (ADR 0043).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AnsweredBy {
+    #[default]
+    User,
+    /// The stack owner's own decision.
+    Owner,
+    /// The stack owner's suggestion, until the user decides.
+    Suggestion,
 }
 
 /// The agent a session runs: Claude Code, Pi under an OpenAI-compatible
@@ -393,6 +424,10 @@ pub struct TurnAttachment {
 pub struct QuestionAnswer {
     pub question_id: String,
     pub text: String,
+    /// Absent: the user's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub by: Option<AnsweredBy>,
 }
 
 /// List the Claude Code sessions of the repo at `dir`, its git worktrees
@@ -433,9 +468,14 @@ pub struct SessionsListed {
 pub struct ReviewAnswer {
     pub review_id: String,
     pub text: String,
+    /// Absent: the user's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub by: Option<AnsweredBy>,
 }
 
-/// What became of a `message_slot` call, as the agent reads it (ADR 0021).
+/// What became of a `message_slot` or `answer_slot` call, as the agent reads
+/// it (ADR 0021, ADR 0043).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SlotMessageSent {
     pub request_id: String,
@@ -451,6 +491,14 @@ pub struct SlotRequestResolved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub slot_id: Option<String>,
+    /// The new slot's number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub number: Option<u32>,
+    /// Why the slot couldn't be made, for the agent: nobody declined it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
 }
 
 /// App -> sidecar.
@@ -630,6 +678,15 @@ pub struct SlotMessageRequest {
     pub request_id: String,
     pub to: String,
     pub message: String,
+}
+
+/// The stack owner called `answer_slot`: the app answers the managed slot's
+/// question or review, and this call with `slot_message.sent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SlotAnswer {
+    pub request_id: String,
+    #[serde(flatten)]
+    pub input: AnswerSlotInput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -862,6 +919,8 @@ pub enum SidecarToApp {
     SlotRequest(SlotRequest),
     #[serde(rename = "slot.message")]
     SlotMessage(SlotMessageRequest),
+    #[serde(rename = "slot.answer")]
+    SlotAnswer(SlotAnswer),
     #[serde(rename = "round.ended")]
     RoundEnded(RoundEnded),
     #[serde(rename = "session.cost")]
@@ -913,6 +972,7 @@ impl SidecarToApp {
             Self::BranchCollected(_) => "branch.collected",
             Self::SlotRequest(_) => "slot.request",
             Self::SlotMessage(_) => "slot.message",
+            Self::SlotAnswer(_) => "slot.answer",
             Self::RoundEnded(_) => "round.ended",
             Self::SessionCost(_) => "session.cost",
             Self::SessionError(_) => "session.error",

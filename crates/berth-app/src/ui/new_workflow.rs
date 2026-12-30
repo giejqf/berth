@@ -5,6 +5,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
+use berth_core::FleetRole;
 use berth_protocol::{Agent, Origin, OriginKind};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, Entity, EventEmitter,
@@ -21,7 +22,7 @@ use super::kit::{Btn, Size, TypeExt as _, icon, input_frame, radio, slot_number,
 use super::modal;
 use super::nodes::web_link;
 use crate::backend::{
-    AgentFix, Command, NewWorkflow, OriginChoice, OriginSource, SlotTrust, SlotTypeInfo,
+    AgentFix, Command, NewWorkflow, OriginChoice, OriginSource, SlotEntry, SlotTrust, SlotTypeInfo,
 };
 use crate::keymap::{Confirm, OriginTab};
 use crate::theme::{MONO, Tokens, ty};
@@ -51,6 +52,8 @@ pub struct NewWorkflowForm {
     /// The agent picked: Codex, or Claude Code (which the model provider
     /// may make Pi); Settings' default to start with (ADR 0038).
     agent: Agent,
+    /// The workflow's slot becomes a stack owner (ADR 0043), or stays one.
+    owner: bool,
     /// Sent already: ⌘↩ in a one-line field reaches both its own handler and
     /// the dialog's Confirm (the input passes the key on).
     submitted: bool,
@@ -126,8 +129,37 @@ impl NewWorkflowForm {
             } else {
                 Agent::Claude
             },
+            owner: false,
             submitted: false,
             focus: cx.focus_handle(),
+        }
+    }
+
+    /// The slot picked to be reused, as the rail has it.
+    fn reused<'a>(&self, cx: &'a App) -> Option<&'a SlotEntry> {
+        let id = self.reuse.as_ref()?.as_ref()?;
+        self.state.read(cx).slots.iter().find(|e| e.slot.id == *id)
+    }
+
+    /// Why the slot can't be a stack owner, if it can't (ADR 0043).
+    fn no_owner(&self, cx: &App) -> Option<String> {
+        if let Some(owner) = self.reused(cx).and_then(|e| e.fleet.owner.as_ref()) {
+            return Some(format!("slot {} manages this slot", owner.number));
+        }
+        let agent = self.agent(cx);
+        (!berth_core::fleet::supports(agent))
+            .then(|| format!("Claude Code only for now, not {}", agent.label()))
+    }
+
+    /// The part in a fleet the slot gets: `None` leaves a reused slot's as
+    /// it is.
+    fn role(&self, cx: &App) -> Option<FleetRole> {
+        let was = self.reused(cx).is_some_and(|e| e.fleet.role.is_owner());
+        let owner = self.owner && self.no_owner(cx).is_none();
+        match (owner, was) {
+            (true, false) => Some(FleetRole::Owner),
+            (false, true) => Some(FleetRole::None),
+            _ => None,
         }
     }
 
@@ -215,6 +247,15 @@ impl NewWorkflowForm {
             };
         }
         self.reuse = Some(slot_id);
+        // It stays a stack owner unless switched off here.
+        self.owner = self.reused(cx).is_some_and(|e| e.fleet.role.is_owner());
+        cx.notify();
+    }
+
+    /// A new slot, on Claude Code, that is a stack owner (ADR 0043).
+    pub fn own_fleet(&mut self, cx: &mut Context<'_, Self>) {
+        self.agent = Agent::Claude;
+        self.owner = true;
         cx.notify();
     }
 
@@ -462,6 +503,7 @@ impl NewWorkflowForm {
         }
         self.submitted = true;
         let agent = self.agent(cx);
+        let role = self.role(cx);
         let s = self.state.read(cx);
         s.backend.send(Command::NewWorkflow(NewWorkflow {
             repo_id: s.repo_id().to_owned(),
@@ -472,6 +514,7 @@ impl NewWorkflowForm {
             origin,
             from_workflow: None,
             agent: Some(agent),
+            role,
         }));
         cx.emit(DismissEvent);
     }
@@ -926,6 +969,8 @@ impl Render for NewWorkflowForm {
                             .when(!on, |d| d.hover(move |s| s.border_color(hover)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.reuse = Some(Some(id.clone()));
+                                this.owner =
+                                    this.reused(cx).is_some_and(|e| e.fleet.role.is_owner());
                                 cx.notify();
                             })),
                         Err(_) => d.opacity(0.55),
@@ -1042,6 +1087,39 @@ impl Render for NewWorkflowForm {
                     ))
                     .child(agent_tab("agent-codex", Agent::Codex, "Codex")),
             );
+        // ---- its part in a fleet (ADR 0043) ----
+        let no_owner = self.no_owner(cx);
+        let owner = self.owner && no_owner.is_none();
+        let can_own = no_owner.is_none();
+        let fleet_row =
+            div()
+                .id("stack-owner")
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .when(can_own, |d| {
+                    d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                        this.owner = !this.owner;
+                        cx.notify();
+                    }))
+                })
+                .when(!can_own, |d| d.opacity(0.55))
+                .child(super::kit::checkbox(&t, owner, 14.))
+                .child(
+                    div()
+                        .flex_none()
+                        .ty(ty::META)
+                        .medium()
+                        .text_color(t.text2)
+                        .child("Stack owner"),
+                )
+                .child(super::kit::shrink(
+                    div().ty(ty::META).text_color(t.text3).truncate().child(
+                        no_owner.unwrap_or_else(|| {
+                            "starts and manages slots of its own, without asking you".to_owned()
+                        }),
+                    ),
+                ));
         let blocked = self.agent_blocked(cx);
         let ready = self.origin(cx).is_some()
             && blocked.is_none()
@@ -1089,7 +1167,15 @@ impl Render for NewWorkflowForm {
                             .px(px(2.))
                                 .child(super::kit::textarea_sized(&self.custom, gpui_component::Size::Medium)),
                     ))
-                    .child(div().pt(px(4.)).child(agent_row))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .pt(px(4.))
+                            .child(agent_row)
+                            .child(fleet_row),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1118,7 +1204,10 @@ impl Render for NewWorkflowForm {
                                                 .rounded(px(6.))
                                                 .child(mode_tab("slot-new", "New slot", !reusing).on_click(
                                                     cx.listener(|this, _, _, cx| {
-                                                        this.reuse = None;
+                                                        // A new slot's part is a choice of its own.
+                                                        if this.reuse.take().is_some() {
+                                                            this.owner = false;
+                                                        }
                                                         cx.notify();
                                                     }),
                                                 ))

@@ -9,8 +9,11 @@
 //! `commands` (the third slot ran `/context` and `/compact`), `links`
 //! (`done`, and a fourth slot the third's agent asked for, the two agents
 //! talking), `links-crowded` (`links`, and four more slots, more links than
-//! the rail's gutter has lanes for), `empty` (a repo without workflows),
+//! the rail's gutter has lanes for), `fleet` (a stack owner and its slots,
+//! ADR 0043; `seed/fleet.rs`), `empty` (a repo without workflows),
 //! `welcome` (only recent repositories).
+
+mod fleet;
 
 use std::path::{Path, PathBuf};
 use std::process::Command as Proc;
@@ -49,6 +52,10 @@ pub fn seed(scenario: &str) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     if scenario == "empty" {
+        return Ok(Some(repo_dir));
+    }
+    if scenario == "fleet" {
+        fleet::seed(&store, &repo.id, &repo_dir)?;
         return Ok(Some(repo_dir));
     }
     let at = |h: u32, m: u32, s: u32| -> i64 {
@@ -121,6 +128,7 @@ pub fn seed(scenario: &str) -> Result<Option<PathBuf>> {
                 vec![]
             },
             attachments: vec![],
+            decision: false,
         }),
         at(12, 10, 0),
     )?;
@@ -190,6 +198,7 @@ pub fn seed(scenario: &str) -> Result<Option<PathBuf>> {
             }.into(),
             review_comments: vec![comment],
             attachments: vec![],
+            decision: false,
         }), at(12, 16, 0))?;
         if let Some(id) = pending_comment.take() {
             s.store.mark_comments_sent(&[id], &p4)?;
@@ -266,6 +275,7 @@ pub fn seed(scenario: &str) -> Result<Option<PathBuf>> {
         text: "Use the Agent tool to run two subagents in parallel: one reads main.rs and records one decision about where a unit test for greet should live; the other checks whether Cargo.toml exists and records one decision about how tests would be run. When both return, ask me whether the test should be an inline `#[cfg(test)]` module or a tests/ directory.".into(),
         review_comments: vec![],
         attachments: vec![],
+        decision: false,
     }), at(12, 2, 40))?;
     if scenario == "working" {
         s.store.set_workflow_state(&wb.id, WorkflowState::Running)?;
@@ -370,6 +380,7 @@ pub fn seed(scenario: &str) -> Result<Option<PathBuf>> {
             allow_free_text: true,
             answer: None,
             answered_at: None,
+            routed: None,
         }), berth_core::ids::now_ms() - 40_000)?;
         s.store
             .set_workflow_state(&wb.id, WorkflowState::AwaitingAnswer)?;
@@ -564,6 +575,7 @@ fn seed_command_rounds(s: &Seeder<'_>, wf: &str, round: &str, at: i64) -> Result
             text: text.into(),
             review_comments: vec![],
             attachments: vec![],
+            decision: false,
         })
     };
     s.node(wf, Some(round), None, prompt("/context"), at)?;
@@ -834,6 +846,7 @@ fn seed_findings(s: &Seeder<'_>, checkout: &Path, wf: &str, round: &str, at: i64
             ),
         ],
         answered_at: None,
+        routed: None,
     }), berth_core::ids::now_ms() - 25_000)?;
     s.store
         .set_workflow_state(wf, WorkflowState::AwaitingAnswer)?;

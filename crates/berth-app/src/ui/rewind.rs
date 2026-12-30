@@ -403,6 +403,7 @@ mod tests {
                 text: text.into(),
                 review_comments: vec![],
                 attachments: vec![],
+                decision: false,
             })
         };
         let view = WorkflowView {

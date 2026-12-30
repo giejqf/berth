@@ -15,6 +15,7 @@ actions!(
         NewWorkflow,
         FollowUpFromOutcome,
         NewWorkflowHere,
+        NewFleet,
         OpenHistory,
         ChooseModel,
         OpenSettings,
@@ -42,6 +43,13 @@ actions!(
         RailNext,
         RailPrev,
         RailOpen,
+        // its two lists: the slots on their own, and the fleets
+        RailSlots,
+        RailFleets,
+        ToggleFleets,
+        // a fleet's slots under their stack owner, folded away or shown
+        FoldFleet,
+        FoldFleets,
         RenameSlot,
         DestroySlot,
         // the conversation's status, set by hand
@@ -53,6 +61,9 @@ actions!(
         ClearStatus,
         // the rail's folded Archived group, shown or folded again
         ToggleArchived,
+        // the slot's part in a fleet
+        ToggleStackOwner,
+        LeaveFleet,
         // event flow
         NextNode,
         PrevNode,
@@ -171,6 +182,18 @@ pub struct ShowReview(pub String);
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = berth, no_json)]
 pub struct RewindTo(pub String);
+
+/// Open Decisions for you on this question or review (by its id), or on the
+/// oldest: what the stack owner left to the user (ADR 0043).
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = berth, no_json)]
+pub struct ShowDecisions(pub Option<String>);
+
+/// The selected slot joins the fleet of this stack owner (its slot id; the
+/// rail's context menu, no binding).
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = berth, no_json)]
+pub struct JoinFleet(pub String);
 
 /// 1–3 on a finding: fix, dismiss, decide (0-based).
 #[derive(Clone, PartialEq, Action)]
@@ -366,7 +389,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "A",
-        label: "Focus the answer card",
+        label: "Focus the answer card, or what the stack owner left to you",
         group: "Answer card",
     },
     Shortcut {
@@ -545,6 +568,7 @@ pub fn palette_actions() -> Vec<(&'static str, &'static str, Box<dyn Action>)> {
             "⌥⌘N",
             Box::new(NewWorkflowHere),
         ),
+        ("New fleet…", "", Box::new(NewFleet)),
         ("Open from history…", "⌘Y", Box::new(OpenHistory)),
         ("Agent, model and effort…", "⌘⇧M", Box::new(ChooseModel)),
         (
@@ -587,6 +611,11 @@ pub fn palette_actions() -> Vec<(&'static str, &'static str, Box<dyn Action>)> {
         ("Focus the composer", "⌘L", Box::new(FocusComposer)),
         ("Attach files…", "⌘⇧O", Box::new(AttachFiles)),
         ("Focus the answer card", "A", Box::new(FocusAnswer)),
+        (
+            "Decisions the stack owner left to you…",
+            "A",
+            Box::new(ShowDecisions(None)),
+        ),
         ("Interrupt the agent", "⌘.", Box::new(Interrupt)),
         (
             "Move the running command or subagent to the background",
@@ -609,6 +638,12 @@ pub fn palette_actions() -> Vec<(&'static str, &'static str, Box<dyn Action>)> {
             "",
             Box::new(ClearStatus),
         ),
+        (
+            "Make this slot a stack owner, or end its fleet",
+            "",
+            Box::new(ToggleStackOwner),
+        ),
+        ("Take this slot out of its fleet", "", Box::new(LeaveFleet)),
         ("Next slot", "⌘⇧]", Box::new(NextSlot)),
         ("Previous slot", "⌘⇧[", Box::new(PrevSlot)),
         (
@@ -616,6 +651,17 @@ pub fn palette_actions() -> Vec<(&'static str, &'static str, Box<dyn Action>)> {
             "⌘⇧A",
             Box::new(JumpToNeeding),
         ),
+        (
+            "Show the fleets, or the slots",
+            "⌥⌘F",
+            Box::new(ToggleFleets),
+        ),
+        (
+            "Collapse or expand this slot's fleet",
+            "Space",
+            Box::new(FoldFleet),
+        ),
+        ("Collapse or expand every fleet", "", Box::new(FoldFleets)),
         ("Collapse or expand the rail", "⌘⇧L", Box::new(ToggleRail)),
         (
             "Show or hide the archived slots",
@@ -665,6 +711,7 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-shift-[", PrevSlot, None),
         KeyBinding::new("cmd-shift-a", JumpToNeeding, None),
         KeyBinding::new("cmd-shift-l", ToggleRail, None),
+        KeyBinding::new("cmd-alt-f", ToggleFleets, None),
         KeyBinding::new("cmd-shift-i", NewWorkflowTab(1), None),
         KeyBinding::new("cmd-shift-r", NewWorkflowTab(2), None),
         KeyBinding::new("cmd-l", FocusComposer, None),
@@ -692,6 +739,9 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("down", RailNext, Some("SlotRail")),
         KeyBinding::new("up", RailPrev, Some("SlotRail")),
         KeyBinding::new("enter", RailOpen, Some("SlotRail")),
+        KeyBinding::new("left", RailSlots, Some("SlotRail")),
+        KeyBinding::new("right", RailFleets, Some("SlotRail")),
+        KeyBinding::new("space", FoldFleet, Some("SlotRail")),
         KeyBinding::new("r", RenameSlot, Some("SlotRail")),
         KeyBinding::new("backspace", DestroySlot, Some("SlotRail")),
         KeyBinding::new("t", MarkTodo, Some("SlotRail")),
@@ -884,6 +934,34 @@ mod tests {
         assert_eq!(
             resolve("cmd-enter", &["RepoWindow", "Dialog"]),
             ["berth::Confirm"]
+        );
+    }
+
+    #[test]
+    fn left_and_right_change_the_rails_list_only_in_the_rail() {
+        assert_eq!(
+            resolve("left", &["RepoWindow", "SlotRail"]),
+            ["berth::RailSlots"]
+        );
+        assert_eq!(
+            resolve("right", &["RepoWindow", "SlotRail"]),
+            ["berth::RailFleets"]
+        );
+        assert_eq!(
+            resolve("right", &["RepoWindow", "EventFlow"]),
+            ["berth::ExpandNode"]
+        );
+    }
+
+    #[test]
+    fn space_folds_a_fleet_only_in_the_rail() {
+        assert_eq!(
+            resolve("space", &["RepoWindow", "SlotRail"]),
+            ["berth::FoldFleet"]
+        );
+        assert!(
+            !resolve("space", &["RepoWindow", "Composer", "Input"])
+                .contains(&"berth::FoldFleet".to_owned())
         );
     }
 

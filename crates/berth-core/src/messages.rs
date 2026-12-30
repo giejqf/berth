@@ -151,14 +151,22 @@ pub fn plan(
     }
 }
 
-/// The turn the recipient's agent reads.
+/// The turn the recipient's agent reads; `stack_owner`: it comes from the
+/// recipient's stack owner (ADR 0043).
 #[must_use]
-pub fn message_turn(from: &str, branch: &str, text: &str) -> String {
-    format!(
-        "Message from slot \"{from}\" (branch `{branch}`), from its agent:\n\n{}\n\n\
-         If it needs an answer, send one with message_slot (to: \"{from}\").",
-        text.trim()
-    )
+pub fn message_turn(from: &str, branch: &str, text: &str, stack_owner: bool) -> String {
+    let who = if stack_owner {
+        format!("Message from your stack owner, slot \"{from}\" (branch `{branch}`)")
+    } else {
+        format!("Message from slot \"{from}\" (branch `{branch}`), from its agent")
+    };
+    // What a managed slot finishes with reaches its stack owner by itself.
+    let answer = if stack_owner {
+        "How you end this round reaches it by itself.".to_owned()
+    } else {
+        format!("If it needs an answer, send one with message_slot (to: \"{from}\").")
+    };
+    format!("{who}:\n\n{}\n\n{answer}", text.trim())
 }
 
 /// What the sending agent reads about where its message went.
@@ -320,9 +328,16 @@ mod tests {
 
     #[test]
     fn the_recipient_reads_who_wrote_and_how_to_answer() {
-        let t = message_turn("Frontend", "berth/frontend", "  The API 500s.\n");
+        let t = message_turn("Frontend", "berth/frontend", "  The API 500s.\n", false);
         assert!(t.starts_with("Message from slot \"Frontend\""), "{t}");
         assert!(t.contains("\n\nThe API 500s.\n\n"), "{t}");
         assert!(t.contains("to: \"Frontend\""), "{t}");
+        // The stack owner hears how the round ends without being told.
+        let t = message_turn("Checkout", "berth/checkout", "Add tests.", true);
+        assert!(
+            t.starts_with("Message from your stack owner, slot \"Checkout\""),
+            "{t}"
+        );
+        assert!(!t.contains("message_slot"), "{t}");
     }
 }

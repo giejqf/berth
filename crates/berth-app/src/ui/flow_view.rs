@@ -384,6 +384,12 @@ impl FlowView {
             WorkflowState::Running => chip(t, Tone::Accent, "Working")
                 .child(spinner("header-spin", 10, t.accent))
                 .flex_row_reverse(),
+            // With its stack owner first (ADR 0043).
+            WorkflowState::AwaitingAnswer if view.with_owner().is_some() => {
+                chip(t, Tone::Accent, "Asked the owner")
+                    .child(icon("question", 12., t.accent))
+                    .flex_row_reverse()
+            }
             WorkflowState::AwaitingAnswer if view.pending_review().is_some() => {
                 chip(t, Tone::Attention, "Needs decisions")
                     .child(icon("findings-bold", 12., t.on_attention))
@@ -410,6 +416,17 @@ impl FlowView {
                     .flex_row_reverse()
             }
             WorkflowState::Idle if interrupted => chip(t, Tone::Neutral, "Interrupted"),
+            // A stack owner between rounds: its slots' reports wake it.
+            WorkflowState::Idle if entry.is_some_and(|e| e.fleet.at_work() > 0) => {
+                let n = entry.map_or(0, |e| e.fleet.at_work());
+                chip(
+                    t,
+                    Tone::Accent,
+                    format!("Waiting on {}", plural(n, "slot", "slots")),
+                )
+                .child(spinner("header-spin", 10, t.accent))
+                .flex_row_reverse()
+            }
             // A handover changes nothing of what waits for review (ADR 0039).
             WorkflowState::Idle
                 if !view
@@ -483,6 +500,9 @@ impl FlowView {
                 .child(div().text_color(t.text3).child("·"))
                 .child(e.slot.slot_type.clone());
         }
+        let managed = entry
+            .and_then(|e| e.fleet.owner.as_ref())
+            .map(|owner| super::fleet::managed_by(t, owner, &self.state));
         if wf.state == WorkflowState::Closed {
             let span = wf.closed_at.unwrap_or(wf.created_at) - wf.created_at;
             meta = meta
@@ -590,9 +610,18 @@ impl FlowView {
                                 window.dispatch_action(Box::new(ToggleReview), cx);
                             }),
                     )
-                    .child(more_menu(t)),
+                    .child(more_menu(t, entry)),
             )
-            .child(meta)
+            .child(match managed {
+                Some(chip) => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(meta)
+                    .child(chip)
+                    .into_any_element(),
+                None => meta.into_any_element(),
+            })
     }
 }
 
@@ -629,8 +658,11 @@ fn manual_chip(t: &Tokens, status: Option<ManualStatus>) -> gpui::Div {
 }
 
 /// "More actions": the destructive and rarer actions.
-fn more_menu(t: &Tokens) -> impl IntoElement {
+fn more_menu(t: &Tokens, entry: Option<&crate::backend::SlotEntry>) -> impl IntoElement {
     let color = t.text2;
+    let owner = entry.is_some_and(|e| e.fleet.role.is_owner());
+    let managed = entry.is_some_and(|e| e.fleet.role.owner().is_some());
+    let can_own = !managed && entry.is_some_and(|e| berth_core::fleet::supports(e.facts.agent));
     Button::new("more-actions")
         .ghost()
         .flex_none()
@@ -639,7 +671,7 @@ fn more_menu(t: &Tokens) -> impl IntoElement {
         // As Berth's own buttons (Component's show the arrow).
         .cursor_pointer()
         .child(icon("more", 16., color))
-        .dropdown_menu(|menu, _, _| {
+        .dropdown_menu(move |menu, _, _| {
             menu.menu("Workflow diff", Box::new(crate::keymap::ReviewWorkflow))
                 .menu("Branch diff", Box::new(crate::keymap::ReviewBranch))
                 .menu("Command palette…", Box::new(crate::keymap::CommandPalette))
@@ -654,6 +686,15 @@ fn more_menu(t: &Tokens) -> impl IntoElement {
                 )
                 .menu("Open from history…", Box::new(crate::keymap::OpenHistory))
                 .menu("Rename slot…", Box::new(crate::keymap::RenameSlot))
+                .menu_with_check_and_disabled(
+                    "Stack owner",
+                    owner,
+                    Box::new(crate::keymap::ToggleStackOwner),
+                    !owner && !can_own,
+                )
+                .when(managed, |m| {
+                    m.menu("Take out of its fleet", Box::new(crate::keymap::LeaveFleet))
+                })
                 .menu("Destroy slot…", Box::new(DestroySlot))
         })
 }
@@ -753,6 +794,13 @@ impl Render for FlowView {
             stopping: state.stopping.clone(),
         });
         let header = self.header(&t, &view, cx);
+        let left_to_you = super::fleet::raised(&view).len();
+        let band = self
+            .state
+            .read(cx)
+            .selected()
+            .filter(|e| e.slot.id == view.workflow.slot_id)
+            .and_then(|e| super::fleet::band(&t, e, left_to_you, &self.state));
         let rows = list(self.list.clone(), move |ix, window, cx| -> AnyElement {
             render_row(ix, &ctx, window, cx)
         })
@@ -802,6 +850,7 @@ impl Render for FlowView {
             .flex_col()
             .bg(t.win)
             .child(header)
+            .children(band)
             .child(
                 div()
                     .flex_1()

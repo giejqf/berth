@@ -41,6 +41,76 @@ pub fn split_option(option: &str) -> (String, Option<String>) {
     }
 }
 
+/// One option to pick: its label, its explanation under it, and `end` (its
+/// key, a tag) at the row's end. `ring` marks the keyboard's row.
+pub fn option_row(
+    t: &Tokens,
+    id: impl Into<SharedString>,
+    option: &str,
+    selected: bool,
+    ring: bool,
+    end: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
+    let (label, desc) = split_option(option);
+    let (hover_bg, hover_border) = (t.raised, t.border_strong);
+    div()
+        .id(id.into())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(12.))
+        .min_h(px(44.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(6.))
+        .border_1()
+        .cursor_pointer()
+        .when(selected, |d| d.border_color(t.accent).bg(t.accent_soft))
+        .when(!selected, |d| {
+            d.border_color(t.border)
+                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        })
+        .when(selected && ring, |d| {
+            d.shadow(vec![
+                BoxShadow {
+                    color: t.accent,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(4.),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: t.card,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(2.),
+                    inset: false,
+                },
+            ])
+        })
+        .child(radio(t, selected, 16.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .semibold()
+                        .child(rich::para_plain(t, &rich::inlines(&label))),
+                )
+                .children(desc.map(|d| {
+                    div()
+                        .ty(ty::META)
+                        .text_color(t.text2)
+                        .child(rich::para_plain(t, &rich::inlines(&d)))
+                })),
+        )
+        .child(end)
+}
+
 impl AnswerCard {
     pub fn new(backend: BackendHandle, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Type your own answer"));
@@ -208,72 +278,23 @@ impl Render for AnswerCard {
         let mut options = div().flex().flex_col().gap(px(6.));
         for (i, option) in q.options.iter().enumerate() {
             let selected = self.selected == Some(i) && !sent;
-            let (label, desc) = split_option(option);
-            let (hover_bg, hover_border) = (t.raised, t.border_strong);
             options = options.child(
-                div()
-                    .id(SharedString::from(format!("answer-option-{i}")))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .min_h(px(44.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .cursor_pointer()
-                    .when(selected, |d| d.border_color(t.accent).bg(t.accent_soft))
-                    .when(!selected, |d| {
-                        d.border_color(t.border)
-                            .hover(move |s| s.bg(hover_bg).border_color(hover_border))
-                    })
-                    .when(selected && keyboard, |d| {
-                        d.shadow(vec![
-                            BoxShadow {
-                                color: t.accent,
-                                offset: point(px(0.), px(0.)),
-                                blur_radius: px(0.),
-                                spread_radius: px(4.),
-                                inset: false,
-                            },
-                            BoxShadow {
-                                color: t.card,
-                                offset: point(px(0.), px(0.)),
-                                blur_radius: px(0.),
-                                spread_radius: px(2.),
-                                inset: false,
-                            },
-                        ])
-                    })
-                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                        this.select(i, cx);
-                        window.focus(&this.focus, cx);
-                        // Double-click picks and answers in one go.
-                        if e.click_count() >= 2 {
-                            this.submit(window, cx);
-                        }
-                    }))
-                    .child(radio(&t, selected, 16.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .semibold()
-                                    .child(rich::para_plain(&t, &rich::inlines(&label))),
-                            )
-                            .children(desc.map(|d| {
-                                div()
-                                    .ty(ty::META)
-                                    .text_color(t.text2)
-                                    .child(rich::para_plain(&t, &rich::inlines(&d)))
-                            })),
-                    )
-                    .child(key_chip(&t, (i + 1).to_string(), selected)),
+                option_row(
+                    &t,
+                    format!("answer-option-{i}"),
+                    option,
+                    selected,
+                    keyboard,
+                    key_chip(&t, (i + 1).to_string(), selected),
+                )
+                .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                    this.select(i, cx);
+                    window.focus(&this.focus, cx);
+                    // Double-click picks and answers in one go.
+                    if e.click_count() >= 2 {
+                        this.submit(window, cx);
+                    }
+                })),
             );
         }
 

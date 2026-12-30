@@ -408,6 +408,8 @@ impl Render for Composer {
             .is_some_and(|n| matches!(n.payload, berth_protocol::NodePayload::Summary(_)));
 
         let reviewing = view.pending_review().is_some();
+        // A stack owner's slots under way (ADR 0043).
+        let waiting_on = state.selected().map_or(0, |e| e.fleet.at_work());
         // A suggested next prompt, while the field is empty (ADR 0016).
         let suggestion = state
             .suggestions
@@ -447,6 +449,12 @@ impl Render for Composer {
                     ],
                     t.text2,
                 ),
+            )
+            .into_any_element(),
+            // The stack owner answers this one (ADR 0043).
+            WorkflowState::AwaitingAnswer if view.with_owner().is_some() => status_line(
+                icon("layers", 14., t.accent),
+                "Waiting for the stack owner's answer. The composer unlocks when the round resumes.",
             )
             .into_any_element(),
             WorkflowState::AwaitingAnswer if reviewing => status_line(
@@ -503,6 +511,14 @@ impl Render for Composer {
                 .child(kbd("Tab"))
                 .child(div().flex_none().child("to use it"))
                 .into_any_element(),
+            _ if waiting_on > 0 => status_line(
+                spinner("composer-spin", 10, t.accent),
+                format!(
+                    "{} at work. What they report wakes the agent; write to tell it more.",
+                    plural(waiting_on, "slot is", "slots are")
+                ),
+            )
+            .into_any_element(),
             _ if focused || has_text => div()
                 .child(format!("Your prompt starts section {}.", wf.section_no))
                 .into_any_element(),
@@ -545,6 +561,9 @@ impl Render for Composer {
                 .into_any_element(),
             WorkflowState::Starting => div()
                 .child("Unlocks when the agent asks or summarizes")
+                .into_any_element(),
+            WorkflowState::AwaitingAnswer if view.with_owner().is_some() => div()
+                .child("Answer it yourself from its card above")
                 .into_any_element(),
             WorkflowState::AwaitingAnswer if reviewing => div()
                 .child("Decisions go through the review pane, not here")

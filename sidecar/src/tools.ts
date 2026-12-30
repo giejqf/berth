@@ -9,7 +9,9 @@ import { z } from "zod";
 import {
   MCP_SERVER_NAME,
   TOOLS,
+  type AnswerSlotInput,
   type AskUserInput,
+  type FleetPart,
   type MessageSlotInput,
   type PresentArtifactInput,
   type PresentReviewInput,
@@ -59,6 +61,24 @@ export const shapes = {
     to: z.string().min(1).describe("The other slot: its number (\"slot 2\"), name or title"),
     message: z.string().min(1).describe("What its agent needs to know, in Markdown"),
   },
+  answer_slot: {
+    slot: z.string().min(1).describe("The slot that asked: its number (\"slot 3\"), name or title"),
+    answer: z.string().optional().describe("For a question: one of its options, or your own words"),
+    decisions: z
+      .array(
+        z.object({
+          finding: z.number().int().positive().describe("The finding's number"),
+          action: z.enum(["fix", "dismiss", "decide"]),
+          note: z.string().optional().describe("For decide: what to do"),
+        }),
+      )
+      .optional()
+      .describe("For review findings: your decision on each"),
+    raise_to_user: z
+      .string()
+      .optional()
+      .describe("Only when the call is the user's: what they have to decide and why. Your answer is then a suggestion."),
+  },
   present_artifact: {
     path: z.string().min(1).describe("The file, absolute or relative to the checkout"),
     title: z.string().min(1).describe("What it shows, in a few words"),
@@ -99,6 +119,7 @@ const schemaMatchesProtocol: {
   present_artifact: Same<Infer<typeof shapes.present_artifact>, PresentArtifactInput>;
   present_review: Same<Infer<typeof shapes.present_review>, PresentReviewInput>;
   message_slot: Same<Infer<typeof shapes.message_slot>, MessageSlotInput>;
+  answer_slot: Same<Infer<typeof shapes.answer_slot>, AnswerSlotInput>;
 } = {
   record_decision: true,
   ask_user: true,
@@ -109,6 +130,7 @@ const schemaMatchesProtocol: {
   present_artifact: true,
   present_review: true,
   message_slot: true,
+  answer_slot: true,
 };
 void schemaMatchesProtocol;
 
@@ -130,6 +152,7 @@ export interface ToolHost {
   presentArtifact(input: PresentArtifactInput, call: CallContext): Promise<ToolOutcome>;
   presentReview(input: PresentReviewInput, call: CallContext): Promise<ToolOutcome>;
   messageSlot(input: MessageSlotInput, call: CallContext): Promise<ToolOutcome>;
+  answerSlot(input: AnswerSlotInput, call: CallContext): Promise<ToolOutcome>;
 }
 
 /** Run berth tool `name` on `host`; `args` were checked against its schema. */
@@ -153,13 +176,27 @@ export function callTool(host: ToolHost, name: ToolName, args: unknown, call: Ca
       return host.presentReview(args as PresentReviewInput, call);
     case "message_slot":
       return host.messageSlot(args as MessageSlotInput, call);
+    case "answer_slot":
+      return host.answerSlot(args as AnswerSlotInput, call);
   }
 }
 
-/** The berth tools on offer: `message_slot` only when Settings allows
- * messages between slots (ADR 0032). */
+/** The berth tools on offer: `message_slot` when Settings allows messages
+ * between slots (ADR 0032), and always within a fleet (ADR 0043), whose stack
+ * owner has `answer_slot` and is the one to start slots. */
 export function offeredTools(options: ServerOptions): ToolName[] {
-  return (Object.keys(shapes) as ToolName[]).filter((name) => name !== "message_slot" || options.slotMessages);
+  return (Object.keys(shapes) as ToolName[]).filter((name) => {
+    switch (name) {
+      case "message_slot":
+        return options.slotMessages || options.fleet !== undefined;
+      case "answer_slot":
+        return options.fleet === "owner";
+      case "request_slot":
+        return options.fleet !== "managed";
+      default:
+        return true;
+    }
+  });
 }
 
 /** Fully qualified name the model sees, e.g. `mcp__berth__ask_user`. */
@@ -189,16 +226,19 @@ function result(outcome: ToolOutcome) {
     : { content: [{ type: "text" as const, text: outcome.error }], isError: true };
 }
 
-/** Which of the tools are on offer: `message_slot` only when Settings
- * allows messages between slots (ADR 0032). */
+/** What decides which of the tools are on offer ({@link offeredTools}). */
 export interface ServerOptions {
+  /** Settings allows messages between slots (ADR 0032). */
   slotMessages: boolean;
+  /** The slot's part in a fleet (ADR 0043). */
+  fleet?: FleetPart;
 }
 
 export function createBerthServer(
   host: ToolHost,
   options: ServerOptions = { slotMessages: true },
 ): McpSdkServerConfigWithInstance {
+  const offered = new Set<string>(offeredTools(options));
   return createSdkMcpServer({
     name: MCP_SERVER_NAME,
     version: VERSION,
@@ -228,13 +268,12 @@ export function createBerthServer(
       tool("present_review", TOOLS.present_review.description, shapes.present_review, async (args, extra) =>
         result(await host.presentReview(args, callContext(extra))),
       ),
-      ...(options.slotMessages
-        ? [
-            tool("message_slot", TOOLS.message_slot.description, shapes.message_slot, async (args, extra) =>
-              result(await host.messageSlot(args, callContext(extra))),
-            ),
-          ]
-        : []),
-    ],
+      tool("message_slot", TOOLS.message_slot.description, shapes.message_slot, async (args, extra) =>
+        result(await host.messageSlot(args, callContext(extra))),
+      ),
+      tool("answer_slot", TOOLS.answer_slot.description, shapes.answer_slot, async (args, extra) =>
+        result(await host.answerSlot(args, callContext(extra))),
+      ),
+    ].filter((t) => offered.has(t.name)),
   });
 }

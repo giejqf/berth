@@ -154,6 +154,11 @@ pub struct Prompt {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<Vec<FileRef>>")]
     pub attachments: Vec<FileRef>,
+    /// The user decided something a stack owner had raised otherwise than it
+    /// suggested: Berth wrote this to the slot for them (ADR 0043).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub decision: bool,
 }
 
 /// Something the agent made for the user to see (`present_artifact`): a
@@ -186,6 +191,64 @@ pub struct Question {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub answered_at: Option<i64>,
+    /// In a managed slot: where it stands with the stack owner (ADR 0043).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub routed: Option<Routed>,
+}
+
+/// Where a managed slot's question or review stands with its stack owner
+/// (ADR 0043).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutedStatus {
+    /// The stack owner has it; the slot's agent waits for its answer.
+    WithOwner,
+    /// The stack owner answered it.
+    Answered,
+    /// The stack owner couldn't decide: the slot's agent goes on with its
+    /// suggestion, and the user decides when they like.
+    Raised,
+    /// Raised; the user kept the suggestion.
+    Kept,
+    /// Raised; the user decided otherwise (`Routed::decision`).
+    Changed,
+    /// The user's to answer, as any slot's question is (`Routed::why`).
+    Returned,
+    /// The slot's agent went on without an answer (its round ended first).
+    Withdrawn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct Routed {
+    pub owner_slot_id: String,
+    pub owner_workflow_id: String,
+    /// The stack owner's name when it was asked.
+    pub owner_name: String,
+    pub status: RoutedStatus,
+    /// Raised: what the stack owner leaves to the user, in its words.
+    /// Returned: why the stack owner doesn't answer it, said to the user
+    /// (absent when they took it over).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub why: Option<String>,
+    /// Changed: what the user decided instead, as the agents read it. The
+    /// question's `answer` stays the suggestion the agent went on with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub decision: Option<String>,
+    /// When the user kept or changed the suggestion (unix epoch milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub decided_at: Option<i64>,
+    /// Changed: the slot's agent hasn't heard of it yet; its next turn says it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub untold: bool,
+    /// The stack owner ended a round without answering and was reminded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub reminded: bool,
 }
 
 /// How much a review finding matters.
@@ -292,6 +355,76 @@ pub struct Review {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub answered_at: Option<i64>,
+    /// In a managed slot: where it stands with the stack owner (ADR 0043).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub routed: Option<Routed>,
+}
+
+/// What a managed slot's agent reports to its stack owner by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetReportKind {
+    /// It ended a section.
+    Summary,
+    /// It answered (`reply`), in a round the user didn't start.
+    Reply,
+    /// It recorded its workflow's outcome.
+    Outcome,
+    /// Its slot or its agent failed.
+    Failed,
+    /// The user decided one of its raised questions otherwise.
+    Decision,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FleetReport {
+    pub kind: FleetReportKind,
+    /// Markdown.
+    pub text: String,
+}
+
+/// What reached the stack owner. A question or review is a copy of the one
+/// in the managed slot's flow; both say the same as it is answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub enum FleetItem {
+    Question(Question),
+    Review(Review),
+    Report(FleetReport),
+}
+
+/// In a stack owner's flow: something one of its managed slots sent up
+/// (ADR 0043).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct Fleet {
+    /// The managed slot, its workflow, and its name then.
+    pub peer_slot_id: String,
+    pub peer_workflow_id: String,
+    pub peer_name: String,
+    pub item: FleetItem,
+}
+
+impl Fleet {
+    /// Where the question or review stands; a report has no such thing.
+    #[must_use]
+    pub fn routed(&self) -> Option<&Routed> {
+        match &self.item {
+            FleetItem::Question(q) => q.routed.as_ref(),
+            FleetItem::Review(r) => r.routed.as_ref(),
+            FleetItem::Report(_) => None,
+        }
+    }
+
+    /// The id of the question or review.
+    #[must_use]
+    pub fn ask_id(&self) -> Option<&str> {
+        match &self.item {
+            FleetItem::Question(q) => Some(&q.question_id),
+            FleetItem::Review(r) => Some(&r.review_id),
+            FleetItem::Report(_) => None,
+        }
+    }
 }
 
 /// A slash command Claude Code ran by itself, without the model (`/context`,
@@ -584,10 +717,11 @@ pub enum NodeKind {
     Refusal,
     Reply,
     Message,
+    Fleet,
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 18] = [
+    pub const ALL: [NodeKind; 19] = [
         Self::Origin,
         Self::Prompt,
         Self::Question,
@@ -606,6 +740,7 @@ impl NodeKind {
         Self::Refusal,
         Self::Reply,
         Self::Message,
+        Self::Fleet,
     ];
 
     #[must_use]
@@ -629,6 +764,7 @@ impl NodeKind {
             Self::Refusal => "refusal",
             Self::Reply => "reply",
             Self::Message => "message",
+            Self::Fleet => "fleet",
         }
     }
 
@@ -662,6 +798,7 @@ pub enum NodePayload {
     Refusal(Refusal),
     Reply(Reply),
     Message(SlotMessage),
+    Fleet(Fleet),
 }
 
 impl NodePayload {
@@ -686,6 +823,7 @@ impl NodePayload {
             Self::Refusal(_) => NodeKind::Refusal,
             Self::Reply(_) => NodeKind::Reply,
             Self::Message(_) => NodeKind::Message,
+            Self::Fleet(_) => NodeKind::Fleet,
         }
     }
 
@@ -710,6 +848,7 @@ impl NodePayload {
             Self::Refusal(p) => serde_json::to_string(p),
             Self::Reply(p) => serde_json::to_string(p),
             Self::Message(p) => serde_json::to_string(p),
+            Self::Fleet(p) => serde_json::to_string(p),
         }
     }
 
@@ -734,6 +873,7 @@ impl NodePayload {
             NodeKind::Refusal => Self::Refusal(serde_json::from_str(json)?),
             NodeKind::Reply => Self::Reply(serde_json::from_str(json)?),
             NodeKind::Message => Self::Message(serde_json::from_str(json)?),
+            NodeKind::Fleet => Self::Fleet(serde_json::from_str(json)?),
         })
     }
 }

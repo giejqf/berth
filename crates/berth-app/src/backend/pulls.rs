@@ -74,6 +74,7 @@ impl Shared {
             origin,
             from_workflow: Some(wf.id),
             agent: None,
+            role: None,
         };
         let (wf, _) = self.prepare_workflow(&req).await?;
         self.provision(&wf).await

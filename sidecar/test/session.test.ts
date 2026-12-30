@@ -602,7 +602,7 @@ describe("request_slot", () => {
     await flush();
     const req = emitter.ofType("slot.request")[0];
     expect(req).toMatchObject({ name: "docs", purpose: "write docs", from_follow_up: "f1" });
-    session.resolveSlotRequest(req?.request_id ?? "", true, "slot-9");
+    session.resolveSlotRequest(req?.request_id ?? "", { approved: true, slotId: "slot-9" });
     expect(await pending).toEqual({ ok: true, text: JSON.stringify({ approved: true, slot_id: "slot-9" }) });
     expect((await session.writeSummary({ done: [], remaining: [] }, {})).ok).toBe(true);
   });

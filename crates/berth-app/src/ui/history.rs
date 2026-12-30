@@ -123,6 +123,9 @@ fn meta(entry: &HistoryEntry, repo: &str) -> String {
                     Some(OutcomeKind::ClaudeArtifact) => "Done · artifact".to_owned(),
                     Some(OutcomeKind::None) | None => "Closed".to_owned(),
                 },
+                WorkflowState::AwaitingAnswer if w.facts.with_owner => {
+                    "Waiting on its stack owner".to_owned()
+                }
                 WorkflowState::AwaitingAnswer => "Waiting on you".to_owned(),
                 WorkflowState::Idle => "Idle".to_owned(),
                 WorkflowState::Running => "Working".to_owned(),
@@ -607,6 +610,8 @@ mod tests {
     fn what_opening_an_entry_in_a_slot_does() {
         let target = SlotEntry {
             window_id: Some("w".into()),
+            fleet: berth_core::FleetView::default(),
+            folded: false,
             slot: slot("a", "host"),
             workflow: Some(workflow("now", "a", WorkflowState::Idle)),
             facts: WorkflowFacts::default(),
@@ -667,6 +672,8 @@ mod tests {
         );
         let boxed_target = SlotEntry {
             window_id: Some("w".into()),
+            fleet: berth_core::FleetView::default(),
+            folded: false,
             slot: slot("c", "inside"),
             workflow: None,
             facts: WorkflowFacts::default(),

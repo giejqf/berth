@@ -516,7 +516,10 @@ fn a_workflow_knows_where_it_came_from_and_whom_it_messaged() {
             "ALTER TABLE workflows DROP COLUMN from_workflow_id;
              ALTER TABLE workflows DROP COLUMN agent;
              ALTER TABLE slots DROP COLUMN codex_model;
-             ALTER TABLE slots DROP COLUMN codex_effort;",
+             ALTER TABLE slots DROP COLUMN codex_effort;
+             ALTER TABLE slots DROP COLUMN fleet;
+             ALTER TABLE slots DROP COLUMN owner_slot_id;
+             ALTER TABLE workflows DROP COLUMN fleet_told;",
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 12).unwrap();
@@ -573,4 +576,23 @@ fn a_workflow_keeps_the_agent_it_started_on() {
     assert_eq!(store.workflow_agent(&wf.id).unwrap(), Agent::Claude);
     store.set_workflow_agent(&wf.id, Agent::Pi).unwrap();
     assert_eq!(store.workflow_agent(&wf.id).unwrap(), Agent::Pi);
+}
+
+#[test]
+fn a_folded_fleet_stays_folded_until_it_ends() {
+    use berth_core::FleetRole;
+    let store = Store::open_in_memory().unwrap();
+    let repo = store.upsert_repo(Path::new("/tmp/repo")).unwrap();
+    let mut s = slot(&repo.id);
+    store.insert_slot(&mut s).unwrap();
+    store.set_fleet_role(&s.id, &FleetRole::Owner).unwrap();
+    assert!(!store.fleet_folded(&s.id).unwrap());
+    store.fold_fleet(&s.id, true).unwrap();
+    assert!(store.fleet_folded(&s.id).unwrap());
+    store.fold_fleet(&s.id, false).unwrap();
+    assert!(!store.fleet_folded(&s.id).unwrap());
+    // A fleet it leads later starts open.
+    store.fold_fleet(&s.id, true).unwrap();
+    store.set_fleet_role(&s.id, &FleetRole::None).unwrap();
+    assert!(!store.fleet_folded(&s.id).unwrap());
 }

@@ -49,13 +49,53 @@ export type Prompt = { text: string, review_comments?: Array<ReviewComment>,
 /**
  * Files the user attached (dragged onto the composer, picked, or pasted).
  */
-attachments?: Array<FileRef>, };
+attachments?: Array<FileRef>, 
+/**
+ * The user decided something a stack owner had raised otherwise than it
+ * suggested: Berth wrote this to the slot for them (ADR 0043).
+ */
+decision?: boolean, };
 
 export type Question = { question_id: string, question: string, options: Array<string>, allow_free_text: boolean, answer?: string, 
 /**
  * Unix epoch milliseconds.
  */
-answered_at?: number, };
+answered_at?: number, 
+/**
+ * In a managed slot: where it stands with the stack owner (ADR 0043).
+ */
+routed?: Routed, };
+
+export type RoutedStatus = "with_owner" | "answered" | "raised" | "kept" | "changed" | "returned" | "withdrawn";
+
+export type Routed = { owner_slot_id: string, owner_workflow_id: string, 
+/**
+ * The stack owner's name when it was asked.
+ */
+owner_name: string, status: RoutedStatus, 
+/**
+ * Raised: what the stack owner leaves to the user, in its words.
+ * Returned: why the stack owner doesn't answer it, said to the user
+ * (absent when they took it over).
+ */
+why?: string, 
+/**
+ * Changed: what the user decided instead, as the agents read it. The
+ * question's `answer` stays the suggestion the agent went on with.
+ */
+decision?: string, 
+/**
+ * When the user kept or changed the suggestion (unix epoch milliseconds).
+ */
+decided_at?: number, 
+/**
+ * Changed: the slot's agent hasn't heard of it yet; its next turn says it.
+ */
+untold?: boolean, 
+/**
+ * The stack owner ended a round without answering and was reminded.
+ */
+reminded?: boolean, };
 
 export type FindingLevel = "low" | "mid" | "high";
 
@@ -95,7 +135,11 @@ summary?: string, findings: Array<Finding>,
 /**
  * When the user sent their decisions (unix epoch milliseconds).
  */
-answered_at?: number, };
+answered_at?: number, 
+/**
+ * In a managed slot: where it stands with the stack owner (ADR 0043).
+ */
+routed?: Routed, };
 
 export type Rewind = { 
 /**
@@ -201,6 +245,22 @@ held_because?: string,
  */
 settled_at?: number, };
 
+export type FleetReportKind = "summary" | "reply" | "outcome" | "failed" | "decision";
+
+export type FleetReport = { kind: FleetReportKind, 
+/**
+ * Markdown.
+ */
+text: string, };
+
+export type FleetItem = { "kind": "question", "payload": Question } | { "kind": "review", "payload": Review } | { "kind": "report", "payload": FleetReport };
+
+export type Fleet = { 
+/**
+ * The managed slot, its workflow, and its name then.
+ */
+peer_slot_id: string, peer_workflow_id: string, peer_name: string, item: FleetItem, };
+
 export type Decision = { title: string, rationale: string, affects: Array<string>, reversible: boolean, };
 
 export type Summary = { done: Array<string>, remaining: Array<string>, follow_ups: Array<FollowUp>, notes?: string, };
@@ -234,11 +294,11 @@ export type Artifact = { artifact_id: string, title: string, description?: strin
  */
 error?: string, };
 
-export type NodeKind = "origin" | "prompt" | "question" | "decision" | "summary" | "outcome" | "subagent_spawn" | "collect_results" | "artifact" | "review" | "rewind" | "reopened" | "handover" | "command" | "compacted" | "refusal" | "reply" | "message";
+export type NodeKind = "origin" | "prompt" | "question" | "decision" | "summary" | "outcome" | "subagent_spawn" | "collect_results" | "artifact" | "review" | "rewind" | "reopened" | "handover" | "command" | "compacted" | "refusal" | "reply" | "message" | "fleet";
 
-export type NodePayload = { "kind": "origin", "payload": Origin } | { "kind": "prompt", "payload": Prompt } | { "kind": "question", "payload": Question } | { "kind": "decision", "payload": Decision } | { "kind": "summary", "payload": Summary } | { "kind": "outcome", "payload": Outcome } | { "kind": "subagent_spawn", "payload": SubagentSpawn } | { "kind": "collect_results", "payload": CollectResults } | { "kind": "artifact", "payload": Artifact } | { "kind": "review", "payload": Review } | { "kind": "rewind", "payload": Rewind } | { "kind": "reopened", "payload": Reopened } | { "kind": "handover", "payload": Handover } | { "kind": "command", "payload": Command } | { "kind": "compacted", "payload": Compacted } | { "kind": "refusal", "payload": Refusal } | { "kind": "reply", "payload": Reply } | { "kind": "message", "payload": SlotMessage };
+export type NodePayload = { "kind": "origin", "payload": Origin } | { "kind": "prompt", "payload": Prompt } | { "kind": "question", "payload": Question } | { "kind": "decision", "payload": Decision } | { "kind": "summary", "payload": Summary } | { "kind": "outcome", "payload": Outcome } | { "kind": "subagent_spawn", "payload": SubagentSpawn } | { "kind": "collect_results", "payload": CollectResults } | { "kind": "artifact", "payload": Artifact } | { "kind": "review", "payload": Review } | { "kind": "rewind", "payload": Rewind } | { "kind": "reopened", "payload": Reopened } | { "kind": "handover", "payload": Handover } | { "kind": "command", "payload": Command } | { "kind": "compacted", "payload": Compacted } | { "kind": "refusal", "payload": Refusal } | { "kind": "reply", "payload": Reply } | { "kind": "message", "payload": SlotMessage } | { "kind": "fleet", "payload": Fleet };
 
-export type ToolName = "record_decision" | "ask_user" | "write_summary" | "record_outcome" | "request_slot" | "present_artifact" | "present_review" | "reply" | "message_slot";
+export type ToolName = "record_decision" | "ask_user" | "write_summary" | "record_outcome" | "request_slot" | "present_artifact" | "present_review" | "reply" | "message_slot" | "answer_slot";
 
 export type FollowUpInput = { id?: string, title: string, description: string, };
 
@@ -258,7 +318,11 @@ message: string, };
 
 export type RequestSlotInput = { name: string, purpose: string, from_follow_up?: string, };
 
-export type RequestSlotResult = { approved: boolean, slot_id?: string, };
+export type RequestSlotResult = { approved: boolean, slot_id?: string, 
+/**
+ * The new slot's number, which the other tools take ("slot 4").
+ */
+number?: number, };
 
 export type PresentArtifactInput = { 
 /**
@@ -275,6 +339,26 @@ to: string,
  * Markdown.
  */
 message: string, };
+
+export type FindingDecision = { 
+/**
+ * The finding's number, from 1.
+ */
+finding: number, action: FindingAction, 
+/**
+ * What to do, for `decide`.
+ */
+note?: string, };
+
+export type AnswerSlotInput = { 
+/**
+ * The managed slot that asked: its number ("2", "slot 2"), name or title.
+ */
+slot: string, answer?: string, decisions?: Array<FindingDecision>, 
+/**
+ * What the user has to decide, and why: the answer is a suggestion.
+ */
+raise_to_user?: string, };
 
 export type FindingInput = { level: FindingLevel, title: string, detail: string, path?: string, line?: number, suggested: FindingAction, };
 
@@ -314,6 +398,16 @@ slot_messages: boolean,
  */
 max_subagents?: number, 
 /**
+ * The slot's part in a fleet, if it has one (ADR 0043).
+ */
+fleet?: FleetPart, 
+/**
+ * The slot's part in a fleet changed since this conversation was last
+ * told: what it is now. Claude Code keeps a conversation's first system
+ * prompt, so the next turn says it.
+ */
+fleet_news?: string, 
+/**
  * Which agent runs the session (ADR 0033, ADR 0038).
  */
 agent: Agent, 
@@ -322,6 +416,10 @@ agent: Agent,
  * sidecar's environment (`BERTH_PI_API_KEY`), never in a message.
  */
 pi?: PiProvider, };
+
+export type FleetPart = "owner" | "managed";
+
+export type AnsweredBy = "user" | "owner" | "suggestion";
 
 export type Agent = "claude" | "pi" | "codex";
 
@@ -415,6 +513,16 @@ slot_messages: boolean,
  */
 max_subagents?: number, 
 /**
+ * The slot's part in a fleet, if it has one (ADR 0043).
+ */
+fleet?: FleetPart, 
+/**
+ * The slot's part in a fleet changed since this conversation was last
+ * told: what it is now. Claude Code keeps a conversation's first system
+ * prompt, so the next turn says it.
+ */
+fleet_news?: string, 
+/**
  * Which agent runs the session (ADR 0033, ADR 0038).
  */
 agent: Agent, 
@@ -442,11 +550,27 @@ export type TurnAttachment = {
  */
 path: string, mime: string, };
 
-export type QuestionAnswer = { question_id: string, text: string, };
+export type QuestionAnswer = { question_id: string, text: string, 
+/**
+ * Absent: the user's.
+ */
+by?: AnsweredBy, };
 
-export type ReviewAnswer = { review_id: string, text: string, };
+export type ReviewAnswer = { review_id: string, text: string, 
+/**
+ * Absent: the user's.
+ */
+by?: AnsweredBy, };
 
-export type SlotRequestResolved = { request_id: string, approved: boolean, slot_id?: string, };
+export type SlotRequestResolved = { request_id: string, approved: boolean, slot_id?: string, 
+/**
+ * The new slot's number.
+ */
+number?: number, 
+/**
+ * Why the slot couldn't be made, for the agent: nobody declined it.
+ */
+error?: string, };
 
 export type SlotMessageSent = { request_id: string, 
 /**
@@ -510,6 +634,16 @@ export type BranchCollected = { branch_id: string, result_text: string, status: 
 export type SlotRequest = { request_id: string, name: string, purpose: string, from_follow_up?: string, };
 
 export type SlotMessageRequest = { request_id: string, to: string, message: string, };
+
+export type SlotAnswer = { request_id: string, 
+/**
+ * The managed slot that asked: its number ("2", "slot 2"), name or title.
+ */
+slot: string, answer?: string, decisions?: Array<FindingDecision>, 
+/**
+ * What the user has to decide, and why: the answer is a suggestion.
+ */
+raise_to_user?: string, };
 
 export type TerminalKind = "write_summary" | "record_outcome" | "unterminated" | "interrupted" | "error" | "command" | "reply";
 
@@ -701,11 +835,11 @@ provider?: string, };
 
 export type SessionError = { message: string, fatal: boolean, };
 
-export type SidecarToApp = { "type": "session.started" } & SessionStarted | { "type": "raw.event" } & RawEvent | { "type": "node.decision" } & NodeDecision | { "type": "node.question" } & NodeQuestion | { "type": "node.summary" } & NodeSummary | { "type": "node.outcome" } & NodeOutcome | { "type": "node.reply" } & NodeReply | { "type": "node.artifact" } & NodeArtifact | { "type": "node.review" } & NodeReview | { "type": "branch.spawned" } & BranchSpawned | { "type": "branch.collected" } & BranchCollected | { "type": "slot.request" } & SlotRequest | { "type": "slot.message" } & SlotMessageRequest | { "type": "round.ended" } & RoundEnded | { "type": "session.cost" } & SessionCost | { "type": "session.error" } & SessionError | { "type": "session.models" } & SessionModels | { "type": "sessions.listed" } & SessionsListed | { "type": "session.context" } & SessionContext | { "type": "session.quota" } & SessionQuota | { "type": "node.compacted" } & NodeCompacted | { "type": "session.commands" } & SessionCommands | { "type": "branch.progress" } & BranchProgress | { "type": "node.refusal" } & NodeRefusal | { "type": "session.suggestion" } & SessionSuggestion | { "type": "session.tasks" } & SessionTasks | { "type": "session.account" } & SessionAccount | { "type": "sessions.renamed" } & SessionsRenamed | { "type": "task.output" } & TaskOutput;
+export type SidecarToApp = { "type": "session.started" } & SessionStarted | { "type": "raw.event" } & RawEvent | { "type": "node.decision" } & NodeDecision | { "type": "node.question" } & NodeQuestion | { "type": "node.summary" } & NodeSummary | { "type": "node.outcome" } & NodeOutcome | { "type": "node.reply" } & NodeReply | { "type": "node.artifact" } & NodeArtifact | { "type": "node.review" } & NodeReview | { "type": "branch.spawned" } & BranchSpawned | { "type": "branch.collected" } & BranchCollected | { "type": "slot.request" } & SlotRequest | { "type": "slot.message" } & SlotMessageRequest | { "type": "slot.answer" } & SlotAnswer | { "type": "round.ended" } & RoundEnded | { "type": "session.cost" } & SessionCost | { "type": "session.error" } & SessionError | { "type": "session.models" } & SessionModels | { "type": "sessions.listed" } & SessionsListed | { "type": "session.context" } & SessionContext | { "type": "session.quota" } & SessionQuota | { "type": "node.compacted" } & NodeCompacted | { "type": "session.commands" } & SessionCommands | { "type": "branch.progress" } & BranchProgress | { "type": "node.refusal" } & NodeRefusal | { "type": "session.suggestion" } & SessionSuggestion | { "type": "session.tasks" } & SessionTasks | { "type": "session.account" } & SessionAccount | { "type": "sessions.renamed" } & SessionsRenamed | { "type": "task.output" } & TaskOutput;
 
 export type AppMessage = { id: string, } & ({ "type": "session.start" } & SessionStart | { "type": "session.resume" } & SessionResume | { "type": "session.turn" } & SessionTurn | { "type": "session.interrupt" } | { "type": "session.stop" } | { "type": "question.answer" } & QuestionAnswer | { "type": "review.answer" } & ReviewAnswer | { "type": "slot_request.resolved" } & SlotRequestResolved | { "type": "slot_message.sent" } & SlotMessageSent | { "type": "session.configure" } & SessionConfigure | { "type": "sessions.list" } & SessionsList | { "type": "session.background" } & SessionBackground | { "type": "sessions.rename" } & SessionsRename | { "type": "task.stop" } & TaskStop | { "type": "task.read" } & TaskRead);
 
-export type SidecarMessage = { id: string, reply_to?: string, } & ({ "type": "session.started" } & SessionStarted | { "type": "raw.event" } & RawEvent | { "type": "node.decision" } & NodeDecision | { "type": "node.question" } & NodeQuestion | { "type": "node.summary" } & NodeSummary | { "type": "node.outcome" } & NodeOutcome | { "type": "node.reply" } & NodeReply | { "type": "node.artifact" } & NodeArtifact | { "type": "node.review" } & NodeReview | { "type": "branch.spawned" } & BranchSpawned | { "type": "branch.collected" } & BranchCollected | { "type": "slot.request" } & SlotRequest | { "type": "slot.message" } & SlotMessageRequest | { "type": "round.ended" } & RoundEnded | { "type": "session.cost" } & SessionCost | { "type": "session.error" } & SessionError | { "type": "session.models" } & SessionModels | { "type": "sessions.listed" } & SessionsListed | { "type": "session.context" } & SessionContext | { "type": "session.quota" } & SessionQuota | { "type": "node.compacted" } & NodeCompacted | { "type": "session.commands" } & SessionCommands | { "type": "branch.progress" } & BranchProgress | { "type": "node.refusal" } & NodeRefusal | { "type": "session.suggestion" } & SessionSuggestion | { "type": "session.tasks" } & SessionTasks | { "type": "session.account" } & SessionAccount | { "type": "sessions.renamed" } & SessionsRenamed | { "type": "task.output" } & TaskOutput);
+export type SidecarMessage = { id: string, reply_to?: string, } & ({ "type": "session.started" } & SessionStarted | { "type": "raw.event" } & RawEvent | { "type": "node.decision" } & NodeDecision | { "type": "node.question" } & NodeQuestion | { "type": "node.summary" } & NodeSummary | { "type": "node.outcome" } & NodeOutcome | { "type": "node.reply" } & NodeReply | { "type": "node.artifact" } & NodeArtifact | { "type": "node.review" } & NodeReview | { "type": "branch.spawned" } & BranchSpawned | { "type": "branch.collected" } & BranchCollected | { "type": "slot.request" } & SlotRequest | { "type": "slot.message" } & SlotMessageRequest | { "type": "slot.answer" } & SlotAnswer | { "type": "round.ended" } & RoundEnded | { "type": "session.cost" } & SessionCost | { "type": "session.error" } & SessionError | { "type": "session.models" } & SessionModels | { "type": "sessions.listed" } & SessionsListed | { "type": "session.context" } & SessionContext | { "type": "session.quota" } & SessionQuota | { "type": "node.compacted" } & NodeCompacted | { "type": "session.commands" } & SessionCommands | { "type": "branch.progress" } & BranchProgress | { "type": "node.refusal" } & NodeRefusal | { "type": "session.suggestion" } & SessionSuggestion | { "type": "session.tasks" } & SessionTasks | { "type": "session.account" } & SessionAccount | { "type": "sessions.renamed" } & SessionsRenamed | { "type": "task.output" } & TaskOutput);
 
 export const MCP_SERVER_NAME = "berth" as const;
 
@@ -714,9 +848,10 @@ export const TOOLS: Record<ToolName, { terminal: boolean; subagent: boolean; des
   ask_user: { terminal: true, subagent: false, description: "Ask the user a question and wait for the answer. Use when you are blocked on a choice that is genuinely theirs. Offer `options` when the answer is one of a few choices; write each as \"Short label — one-line consequence\". Ends the round while waiting; the answer resumes it." },
   write_summary: { terminal: true, subagent: false, description: "End the round with a summary of what was done and what remains. Ends the current section; the user reviews the section diff next. List follow-ups that deserve their own workflow." },
   record_outcome: { terminal: true, subagent: false, description: "Record how the workflow ended (usually the PR you opened with `gh`). Ends the workflow. Use kind=pr with the PR URL as ref. When the result is a page you published with the Artifact tool, use kind=claude_artifact with its claude.ai link as ref." },
-  request_slot: { terminal: false, subagent: false, description: "Ask the app to create a new slot with its own workflow (for example to pursue a follow-up in parallel). The user must approve. The current workflow continues here." },
+  request_slot: { terminal: false, subagent: false, description: "Ask the app to create a new slot with its own workflow (for example to pursue a follow-up in parallel). The current workflow continues here. The user must approve, unless you are the stack owner of a fleet: then the slot starts at once, managed by you, and `purpose` is all its agent knows of the task." },
   present_artifact: { terminal: false, subagent: false, description: "Show the user a file you made: a screenshot, a screen recording, a rendered chart or page, a report. Save it first, then pass its path and a short title. The app copies it and shows it as a card in the event flow. Non-blocking." },
   present_review: { terminal: true, subagent: false, description: "Present code review findings and wait for the user's decision on each. One finding per issue: its level (high: a bug, data loss or a security hole; mid: worth fixing before merge; low: a nit), a one-line title, the detail (why it matters, what a fix would be), where it is, and what you suggest: fix, dismiss (not worth changing), or decide (a judgment call that is theirs). The user picks for each and the decisions come back as the result: fix what they marked fix, leave the dismissed ones, follow their words on the rest. Ends the round while waiting; the decisions resume it." },
   reply: { terminal: true, subagent: false, description: "End the round with your answer to the user, when you answered a question or discussed something and changed nothing for them to review. The message is Markdown and shows in the flow under their message: answer fully there, since they don't read your other text. Does not end the section. When you changed files, use write_summary instead." },
   message_slot: { terminal: false, subagent: false, description: "Send a message to the agent in another slot of this repository, when its work needs to know something: a bug you found in the part it builds, an interface you need from it or changed for it, an answer to its message. Name the slot as the user or its message did: its number (\"slot 2\"), name or title. Its agent reads the message at its next step, or starts on it if it was idle; the user sees it in both slots. Don't fix the other slot's code yourself. Any answer comes back to you as a message. The result says whether it was delivered or is held for the user. Non-blocking; not a terminal tool." },
+  answer_slot: { terminal: false, subagent: false, description: "Answer what a slot you manage asked: its agent waits for you. For a question, give `answer`: one of its options, or your own words. For code review findings, give `decisions`, one per finding by its number: fix, dismiss, or decide with a `note` that says what to do; a finding you leave out goes as its agent suggests. When the call is the user's and not yours to make, still give the answer you would suggest, and say in `raise_to_user` what they have to decide and why: the slot goes on with your suggestion at once, and the user confirms or changes it when they like. Non-blocking; not a terminal tool." },
 };

@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use berth_core::{Node, WorkflowView};
-use berth_protocol::{Finding, FindingAction, FindingLevel, NodePayload, Review};
+use berth_protocol::{Finding, FindingAction, FindingLevel, NodePayload, Review, RoutedStatus};
 use gpui::{
     Anchor, AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
@@ -150,6 +150,62 @@ pub fn choice_counts(findings: &[Finding]) -> String {
     .map(|(n, what)| format!("{n} {what}"))
     .collect::<Vec<_>>()
     .join(" · ")
+}
+
+/// Fix | Dismiss | Decide for one finding: `current` on, the suggestion
+/// marked with a dot (`who` made it, in its tooltip). `pick` takes a click.
+pub fn choice_segments(
+    t: &Tokens,
+    id: &str,
+    current: FindingAction,
+    suggested: FindingAction,
+    who: &'static str,
+    pick: impl Fn(FindingAction, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let mut segs = div()
+        .flex()
+        .flex_none()
+        .gap(px(2.))
+        .p(px(2.))
+        .bg(t.raised)
+        .rounded(px(6.));
+    for (k, action) in FindingAction::ALL.into_iter().enumerate() {
+        let on = action == current;
+        let hover = t.text;
+        let pick = pick.clone();
+        segs = segs.child(
+            div()
+                .id(SharedString::from(format!("{id}-{}", action.as_str())))
+                .h(px(22.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .rounded(px(4.))
+                .ty(ty::META)
+                .cursor_pointer()
+                .when(on, |d| d.bg(t.win).text_color(t.text).medium())
+                .when(!on, |d| {
+                    d.text_color(t.text2).hover(move |s| s.text_color(hover))
+                })
+                .when(action == suggested, |d| {
+                    d.child(dot(5., t.accent)).tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(format!(
+                            "{who}: {}  {}",
+                            action.label(),
+                            k + 1
+                        ))
+                        .build(w, cx)
+                    })
+                })
+                .child(action.label())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    pick(action, window, cx);
+                }),
+        );
+    }
+    segs
 }
 
 /// A finding's detail for its card, cut short past [`DETAIL_MAX`] characters.
@@ -407,56 +463,24 @@ impl FindingsView {
         suggested: FindingAction,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let mut segs = div()
-            .flex()
-            .flex_none()
-            .gap(px(2.))
-            .p(px(2.))
-            .bg(t.raised)
-            .rounded(px(6.));
-        for (k, action) in FindingAction::ALL.into_iter().enumerate() {
-            let on = action == current;
-            let hover = t.text;
-            let seg = div()
-                .id(SharedString::from(format!(
-                    "finding-{ix}-{}",
-                    action.as_str()
-                )))
-                .h(px(22.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .rounded(px(4.))
-                .ty(ty::META)
-                .cursor_pointer()
-                .when(on, |d| d.bg(t.win).text_color(t.text).medium())
-                .when(!on, |d| {
-                    d.text_color(t.text2).hover(move |s| s.text_color(hover))
-                })
-                .when(action == suggested, |d| {
-                    d.child(dot(5., t.accent)).tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(format!(
-                            "The agent suggests: {}  {}",
-                            action.label(),
-                            k + 1
-                        ))
-                        .build(w, cx)
-                    })
-                })
-                .child(action.label())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.set_choice(ix, action, true, window, cx);
-                }));
-            segs = segs.child(seg);
-        }
-        segs
+        let this = cx.entity().downgrade();
+        choice_segments(
+            t,
+            &format!("finding-{ix}"),
+            current,
+            suggested,
+            "The agent suggests",
+            move |action, window, cx| {
+                let _ = this.update(cx, |this, cx| this.set_choice(ix, action, true, window, cx));
+            },
+        )
     }
 
     /// What was decided, once sent.
-    fn decided(t: &Tokens, f: &Finding) -> Div {
+    /// `by_owner`: its stack owner did, not the user (ADR 0043).
+    fn decided(t: &Tokens, f: &Finding, by_owner: bool) -> Div {
         match f.choice {
+            Some(FindingAction::Decide) if by_owner => chip(t, Tone::Neutral, "Owner’s call"),
             Some(FindingAction::Fix) => chip(t, Tone::Accent, "Fix"),
             Some(FindingAction::Dismiss) => chip(t, Tone::Neutral, "Dismissed"),
             Some(FindingAction::Decide) => chip(t, Tone::Neutral, "Your call"),
@@ -746,7 +770,7 @@ impl Render for FindingsView {
             let control = if open {
                 self.choice_control(&t, i, choices[i], f.suggested, cx)
             } else {
-                Self::decided(&t, f)
+                Self::decided(&t, f, crate::ui::fleet::owner_decided(&review))
             };
             let note: Option<AnyElement> = match (&notes[i], &f.note) {
                 (Some(input), _) => {
@@ -927,12 +951,23 @@ impl Render for FindingsView {
                 .gap(px(6.))
                 .child(icon("check-bold", 12., t.done))
                 .child(crate::ui::kit::shrink(format!(
-                    "Sent {} · {}",
-                    clock(at),
-                    choice_counts(&review.findings)
+                    "{} · {}",
+                    crate::ui::fleet::decisions_by(&review)
+                        .unwrap_or_else(|| format!("Sent {}", clock(at))),
+                    if crate::ui::fleet::owner_decided(&review) {
+                        crate::ui::fleet::owner_counts(&review.findings)
+                    } else {
+                        choice_counts(&review.findings)
+                    }
                 )))
         } else {
-            div().child("Not answered: the round ended before your decisions.")
+            // A managed slot's review may be with its stack owner (ADR 0043).
+            div().child(match review.routed.as_ref().map(|r| r.status) {
+                Some(RoutedStatus::WithOwner) => {
+                    "The stack owner decides on these. What it can’t decide, it raises to you."
+                }
+                _ => "Not answered: the round ended before your decisions.",
+            })
         };
         let footer = div()
             .flex()

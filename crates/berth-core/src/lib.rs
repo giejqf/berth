@@ -9,6 +9,7 @@ pub mod commands;
 pub mod engine;
 pub mod error;
 pub mod files;
+pub mod fleet;
 pub mod flow;
 pub mod ids;
 pub mod links;
@@ -23,8 +24,12 @@ pub mod transcript;
 pub mod update;
 pub mod usage;
 
-pub use engine::{AnswerDelivery, Effect, Engine, Posted, Recipient, Rewound, Sender, Submission};
+pub use engine::{
+    AnswerDelivery, AskAnswer, Decided, Effect, Engine, Posted, Recipient, Rewound, Sender,
+    SlotAnswerPlan, Submission,
+};
 pub use error::{CoreError, Result};
+pub use fleet::{FleetMember, FleetRole, FleetView, MemberStatus, Standing};
 pub use model::*;
 pub use policy::{AgentLimits, MessagePolicy};
 pub use provider::{Provider, ProviderApi, ProviderKind, ProviderModel};

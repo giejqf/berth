@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use berth_core::FleetRole;
 use berth_protocol::SlotRequest;
 use std::time::{Duration, Instant};
 
@@ -38,7 +39,7 @@ use super::slot_swipe;
 use super::terminal::{self, TerminalEvent, TerminalView};
 use super::windows::{Dragged, SlotDrag, WindowDrag};
 use super::{RepoState, details};
-use crate::backend::{Command, ToastLevel};
+use crate::backend::{Command, FleetChange, ToastLevel};
 use crate::keymap::{
     AttachFiles, AttachPaths, ChooseModel, ClaudeAccount, CloseWindow, CommandPalette, DestroySlot,
     FocusAnswer, FocusComposer, FollowUpFromOutcome, Interrupt, JumpToNeeding, MergeAllWindows,
@@ -54,6 +55,10 @@ use crate::keymap::{
 use crate::keymap::{
     CloseTerminal, HideTerminal, KillTerminal, NewTerminal, NextTerminal, PrevTerminal,
     ToggleTerminal, ToggleTerminalSize,
+};
+use crate::keymap::{
+    FoldFleet, FoldFleets, JoinFleet, LeaveFleet, NewFleet, ShowDecisions, ToggleFleets,
+    ToggleStackOwner,
 };
 use crate::theme::{MONO, Tokens, ty};
 
@@ -793,6 +798,16 @@ impl RepoWindow {
         }
     }
 
+    /// New workflow, set to start a stack owner.
+    fn new_fleet(&mut self, _: &NewFleet, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.new_workflow(&NewWorkflow, window, cx);
+        if let Some((view, ..)) = &self.modal
+            && let Ok(form) = view.clone().downcast::<NewWorkflowForm>()
+        {
+            form.update(cx, NewWorkflowForm::own_fleet);
+        }
+    }
+
     pub fn new_workflow_tab(
         &mut self,
         tab: usize,
@@ -831,6 +846,35 @@ impl RepoWindow {
         let backend = state.backend.clone();
         let dialog = cx.new(|cx| super::rewind::RewindDialog::new(&view, node_id, backend, cx));
         self.open_modal(dialog, window, cx);
+    }
+
+    /// Decisions for you: what the stack owner raised, on `ask_id` or the
+    /// oldest. Whether the selected slot had any.
+    fn show_decisions(
+        &mut self,
+        ask_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let state = self.state.clone();
+        let Some(dialog) = super::decisions::DecisionsDialog::open(&state, ask_id, window, cx)
+        else {
+            return false;
+        };
+        self.open_modal(dialog, window, cx);
+        true
+    }
+
+    /// The selected slot's part in a fleet changes (ADR 0043). The backend
+    /// refuses what can't be, and says why.
+    fn change_fleet(&mut self, change: FleetChange, cx: &mut Context<'_, Self>) {
+        let state = self.state.read(cx);
+        if let Some(e) = state.selected() {
+            state.backend.send(Command::ChangeFleet {
+                slot_id: e.slot.id.clone(),
+                change,
+            });
+        }
     }
 
     /// The selected slot's conversation takes `status` by hand, or goes back
@@ -1154,6 +1198,7 @@ impl Render for RepoWindow {
             .key_context("RepoWindow")
             .on_action(cx.listener(Self::new_workflow))
             .on_action(cx.listener(Self::new_workflow_here))
+            .on_action(cx.listener(Self::new_fleet))
             .on_action(cx.listener(Self::choose_model))
             .on_action(cx.listener(Self::settings))
             .on_action(cx.listener(Self::claude_account))
@@ -1190,6 +1235,34 @@ impl Render for RepoWindow {
                 this.state.update(cx, RepoState::toggle_archived);
             }))
             .on_action(cx.listener(|this, _: &ClearStatus, _, cx| this.set_status(None, cx)))
+            .on_action(cx.listener(|this, _: &ToggleStackOwner, _, cx| {
+                let owner = this
+                    .state
+                    .read(cx)
+                    .selected()
+                    .is_some_and(|e| e.fleet.role.is_owner());
+                let change = if owner {
+                    FleetChange::Leave
+                } else {
+                    FleetChange::Own
+                };
+                this.change_fleet(change, cx);
+            }))
+            .on_action(cx.listener(|this, a: &JoinFleet, _, cx| {
+                this.change_fleet(FleetChange::Join(a.0.clone()), cx);
+            }))
+            .on_action(cx.listener(|this, _: &LeaveFleet, _, cx| {
+                let state = this.state.read(cx);
+                if state
+                    .selected()
+                    .is_some_and(|e| e.fleet.role != FleetRole::None)
+                {
+                    this.change_fleet(FleetChange::Leave, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, a: &ShowDecisions, window, cx| {
+                this.show_decisions(a.0.as_deref(), window, cx);
+            }))
             .on_action(cx.listener(|this, a: &ShowFile, window, cx| {
                 this.show_files(Some(a.0.clone()), window, cx);
             }))
@@ -1225,6 +1298,23 @@ impl Render for RepoWindow {
                 this.rail_override = Some(!now);
                 cx.notify();
             }))
+            // The strip shows both lists; the rail one of them.
+            .on_action(cx.listener(|this, _: &FoldFleet, _, cx| {
+                this.state.update(cx, RepoState::toggle_fleet);
+            }))
+            .on_action(cx.listener(|this, _: &FoldFleets, _, cx| {
+                this.state.update(cx, RepoState::toggle_fleets);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFleets, window, cx| {
+                if this.rail_collapsed(window, cx) {
+                    this.rail_override = Some(false);
+                }
+                this.state.update(cx, |s, cx| {
+                    let tab = s.rail_tab.other();
+                    s.show_tab(tab, cx);
+                });
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
                 this.composer.update(cx, |c, cx| c.focus(window, cx));
             }))
@@ -1235,8 +1325,15 @@ impl Render for RepoWindow {
                     .read(cx)
                     .selected_view()
                     .and_then(|v| v.pending_review().map(|(_, r)| r.review_id.clone()));
+                let asked = this
+                    .state
+                    .read(cx)
+                    .selected_view()
+                    .is_some_and(|v| v.pending_question().is_some());
                 match review {
                     Some(id) => this.show_findings(Some(id), window, cx),
+                    // Nothing waits: what the stack owner left to decide.
+                    None if !asked && this.show_decisions(None, window, cx) => {}
                     None => this.flow.update(cx, |f, cx| f.focus_answer(window, cx)),
                 }
             }))

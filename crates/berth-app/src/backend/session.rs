@@ -8,8 +8,8 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use berth_core::{AnswerDelivery, Effect, Engine, SlotState, WorkflowState, prompt};
 use berth_protocol::{
-    Agent, AppToSidecar, ConnectorSkill, FindingAction, PiApi, PiModel, PiProvider, QuestionAnswer,
-    ReviewAnswer, SessionResume, SessionStart, SessionTurn, TurnAttachment,
+    Agent, AnsweredBy, AppToSidecar, ConnectorSkill, FindingAction, PiApi, PiModel, PiProvider,
+    QuestionAnswer, ReviewAnswer, SessionResume, SessionStart, SessionTurn, TurnAttachment,
 };
 use berth_sidecar_client::{Sidecar, SidecarEvent};
 use berth_slot::Placement;
@@ -21,9 +21,21 @@ use super::{AgentFix, Shared, ToastLevel, UiEvent, lock};
 pub(crate) struct Session {
     sidecar: Sidecar,
     pi_relay: Option<berth_proxy::Proxy>,
+    /// What its agent was told of the slot's part in a fleet when the session
+    /// started ([`berth_core::Standing::key`]); the workflow keeps it once a
+    /// round has brought it to the conversation.
+    told_fleet: std::sync::Mutex<String>,
 }
 
 impl Session {
+    pub(super) fn told_fleet(&self) -> String {
+        lock(&self.told_fleet).clone()
+    }
+
+    pub(super) fn tell_fleet(&self, key: String) {
+        *lock(&self.told_fleet) = key;
+    }
+
     pub(crate) fn send(&self, msg: AppToSidecar) -> Result<()> {
         self.sidecar.send(msg).map(|_| ()).map_err(Into::into)
     }
@@ -60,14 +72,7 @@ impl Shared {
         let host = slot.placement != Placement::Inside.as_str();
         let remote = super::is_ssh(&repo.path);
         let provider = self.provider();
-        // A conversation keeps the agent it started on; one New workflow
-        // started on Codex has it from the start (ADR 0038).
-        let stored = self.core().store.workflow_agent(&wf.id)?;
-        let agent = if wf.claude_session_id.is_some() || stored == Agent::Codex {
-            stored
-        } else {
-            provider.new_agent(host || remote)
-        };
+        let agent = self.agent_of(&wf, &slot, &repo.path)?;
         let pi = agent == Agent::Pi;
         let codex = agent == Agent::Codex;
         if codex && !host {
@@ -204,8 +209,22 @@ impl Shared {
         // What Settings lets the agent do beyond its slot (ADR 0032); without
         // messages, it doesn't hear of the other slots either.
         let limits = self.agent_limits();
+        // Its fleet, which it hears of whatever Settings says (ADR 0043). A
+        // conversation that began in another part hears the news with its
+        // next turn: Claude Code keeps its first system prompt.
+        let (standing, fleet_news) = {
+            let core = self.core();
+            let standing = berth_core::fleet::standing(&core.store, &slot.id, agent)?;
+            let told = core.store.fleet_told(&wf.id)?;
+            let news = wf
+                .claude_session_id
+                .is_some()
+                .then(|| standing.news(told.as_deref()))
+                .flatten();
+            (standing, news)
+        };
         let other_slots = if limits.messages.allows() {
-            self.other_slots(&slot)
+            self.other_slots(&slot, &standing)
         } else {
             Vec::new()
         };
@@ -223,6 +242,7 @@ impl Shared {
                 .as_deref()
                 .filter(|_| slot.slot_type != "worktree"),
             other_slots: &other_slots,
+            fleet: &standing,
         });
 
         let cmd = if host {
@@ -252,7 +272,11 @@ impl Shared {
         } else {
             Sidecar::spawn(cmd)?
         };
-        let session = Arc::new(Session { sidecar, pi_relay });
+        let session = Arc::new(Session {
+            sidecar,
+            pi_relay,
+            told_fleet: std::sync::Mutex::new(standing.key()),
+        });
 
         let start = SessionStart {
             workflow_id: wf.id.clone(),
@@ -277,6 +301,8 @@ impl Shared {
             ),
             slot_messages: limits.messages.allows(),
             max_subagents: limits.max_subagents,
+            fleet: standing.part(),
+            fleet_news,
             agent,
             pi: pi.then(|| PiProvider {
                 // As the proxy goes: `/v1` for a bare host, an Azure
@@ -334,6 +360,23 @@ impl Shared {
                 .pump(wf.id.clone(), agent, remote, session.clone(), events),
         );
         Ok(session)
+    }
+
+    /// The agent a workflow's conversation runs on, or will: it keeps the one
+    /// it started on; one New workflow started on Codex has it from the start
+    /// (ADR 0038).
+    pub(super) fn agent_of(
+        &self,
+        wf: &berth_core::Workflow,
+        slot: &berth_core::Slot,
+        repo: &std::path::Path,
+    ) -> Result<Agent> {
+        let stored = self.core().store.workflow_agent(&wf.id)?;
+        if wf.claude_session_id.is_some() || stored == Agent::Codex {
+            return Ok(stored);
+        }
+        let host = slot.placement != Placement::Inside.as_str();
+        Ok(self.provider().new_agent(host || super::is_ssh(repo)))
     }
 
     /// Whether `session` is still the workflow's live session (a newer one may
@@ -466,7 +509,7 @@ impl Shared {
     /// After handing `session` a turn or an answer: if it died meanwhile (its
     /// exit was already settled), settle the round just opened too, or the
     /// workflow would stay Running with no agent behind it.
-    fn settle_if_gone(self: &Arc<Self>, workflow_id: &str, session: &Arc<Session>) {
+    pub(super) fn settle_if_gone(self: &Arc<Self>, workflow_id: &str, session: &Arc<Session>) {
         if self.is_current(workflow_id, session) {
             return;
         }
@@ -485,15 +528,16 @@ impl Shared {
         }
     }
 
-    /// The repo's other slots, as the agent's context lists them (ADR 0021).
-    fn other_slots(&self, slot: &berth_core::Slot) -> Vec<String> {
+    /// The repo's other slots, as the agent's context lists them (ADR 0021);
+    /// those it hears of as its fleet (`standing`) are left out.
+    fn other_slots(&self, slot: &berth_core::Slot, standing: &berth_core::Standing) -> Vec<String> {
         let core = self.core();
         let Ok(slots) = core.store.live_slots(&slot.repo_id) else {
             return Vec::new();
         };
         slots
             .into_iter()
-            .filter(|s| s.id != slot.id)
+            .filter(|s| s.id != slot.id && !standing.knows(&s.id))
             .filter_map(|s| {
                 let wf = core.store.workflows_for_slot(&s.id).ok()?.pop()?;
                 Some(berth_core::messages::slot_line(&s, Some(&wf)))
@@ -601,14 +645,16 @@ impl Shared {
     ) -> Result<()> {
         Engine::open_question(&self.core().store, workflow_id, question_id)?;
         let session = self.ensure_session(workflow_id).await?;
-        let delivery = {
+        let (delivery, fx) = {
             let mut core = self.core();
             let super::Core { store, engine } = &mut *core;
             engine.answer(store, workflow_id, question_id, text)?
         };
         Self::deliver(&session, delivery)?;
+        self.run_effects(workflow_id, fx);
         self.settle_if_gone(workflow_id, &session);
         self.emit_workflow(workflow_id);
+        self.catch_up_soon(workflow_id);
         Ok(())
     }
 
@@ -620,14 +666,16 @@ impl Shared {
     ) -> Result<()> {
         Engine::decided_review(&self.core().store, workflow_id, review_id, choices)?;
         let session = self.ensure_session(workflow_id).await?;
-        let delivery = {
+        let (delivery, fx) = {
             let mut core = self.core();
             let super::Core { store, engine } = &mut *core;
             engine.answer_review(store, workflow_id, review_id, choices)?
         };
         Self::deliver(&session, delivery)?;
+        self.run_effects(workflow_id, fx);
         self.settle_if_gone(workflow_id, &session);
         self.emit_workflow(workflow_id);
+        self.catch_up_soon(workflow_id);
         Ok(())
     }
 
@@ -697,16 +745,31 @@ impl Shared {
 
     /// Send an answer (or review decisions) to the blocked tool call, or as a
     /// new turn when that call died with an earlier sidecar.
-    fn deliver(session: &Session, delivery: AnswerDelivery) -> Result<()> {
+    pub(super) fn deliver(session: &Session, delivery: AnswerDelivery) -> Result<()> {
+        // The user's answer is an answer; another's says whose it is.
+        let other = |by| (by != AnsweredBy::User).then_some(by);
         match delivery {
-            AnswerDelivery::Answer { question_id, text } => {
+            AnswerDelivery::Answer {
+                question_id,
+                text,
+                by,
+            } => {
                 session.send(AppToSidecar::QuestionAnswer(QuestionAnswer {
                     question_id,
                     text,
+                    by: other(by),
                 }))?;
             }
-            AnswerDelivery::Review { review_id, text } => {
-                session.send(AppToSidecar::ReviewAnswer(ReviewAnswer { review_id, text }))?;
+            AnswerDelivery::Review {
+                review_id,
+                text,
+                by,
+            } => {
+                session.send(AppToSidecar::ReviewAnswer(ReviewAnswer {
+                    review_id,
+                    text,
+                    by: other(by),
+                }))?;
             }
             AnswerDelivery::Turn(text) => {
                 session.send(AppToSidecar::SessionTurn(SessionTurn {
@@ -801,6 +864,14 @@ impl Shared {
                     }
                     let round_ended =
                         matches!(msg.body, berth_protocol::SidecarToApp::RoundEnded(_));
+                    // What the session was told of its fleet is in the
+                    // conversation now; a slash command's round leaves it to
+                    // the next turn (ADR 0043).
+                    if let berth_protocol::SidecarToApp::RoundEnded(r) = &msg.body
+                        && r.terminal_kind != berth_protocol::TerminalKind::Command
+                    {
+                        self.remember_told_fleet(&workflow_id, &session.told_fleet());
+                    }
                     let result = {
                         let mut core = self.core();
                         let super::Core { store, engine } = &mut *core;
@@ -831,6 +902,7 @@ impl Shared {
                         self.retire_session(&workflow_id);
                     } else if round_ended {
                         self.restart_if_due(&workflow_id);
+                        self.catch_up_soon(&workflow_id);
                     }
                 }
                 SidecarEvent::ProtocolError { line, error } => {
@@ -896,7 +968,13 @@ impl Shared {
     }
 
     pub(super) fn run_effects(self: &Arc<Self>, workflow_id: &str, fx: Vec<Effect>) {
-        let mut refresh_flow = false;
+        // Flows to show again: a fleet's effects reach its other slots' too.
+        let mut flows: Vec<String> = Vec::new();
+        let mut changed = |id: String| {
+            if !flows.contains(&id) {
+                flows.push(id);
+            }
+        };
         let mut refresh_slots = false;
         for effect in fx {
             match effect {
@@ -953,13 +1031,37 @@ impl Shared {
                     workflow_id,
                     request,
                 } => {
-                    if let Ok(repo_id) = self.repo_of_workflow(&workflow_id) {
+                    // A stack owner starts its slots without asking (ADR 0043).
+                    if self.is_stack_owner(&workflow_id) {
+                        tokio::spawn(self.clone().start_managed(workflow_id, request));
+                    } else if let Ok(repo_id) = self.repo_of_workflow(&workflow_id) {
                         self.emit(UiEvent::SlotRequest {
                             repo_id,
                             workflow_id,
                             request,
                         });
                     }
+                }
+                Effect::AskOwner {
+                    workflow_id,
+                    ask_id,
+                } => {
+                    tokio::spawn(self.clone().ask_owner(workflow_id, ask_id));
+                }
+                Effect::AnswerSlot {
+                    workflow_id,
+                    request,
+                } => {
+                    tokio::spawn(self.clone().answer_slot(workflow_id, request));
+                }
+                Effect::ReportToOwner {
+                    workflow_id,
+                    report,
+                } => {
+                    tokio::spawn(self.clone().report_to_owner(workflow_id, report));
+                }
+                Effect::OwnerLeftWaiting { workflow_id } => {
+                    tokio::spawn(self.clone().remind_owner(workflow_id));
                 }
                 Effect::Error { message, fatal, .. } => {
                     let repo = self.repo_of_workflow(workflow_id).ok();
@@ -970,13 +1072,17 @@ impl Shared {
                     };
                     self.toast(repo, level, message);
                 }
-                Effect::FlowChanged { .. } => refresh_flow = true,
-                Effect::Cost { .. } => {
-                    refresh_flow = true;
+                Effect::FlowChanged { workflow_id: id } => {
+                    // Another slot's flow: a question asked or settled there.
+                    refresh_slots |= id != workflow_id;
+                    changed(id);
+                }
+                Effect::Cost { workflow_id, .. } => {
+                    changed(workflow_id);
                     refresh_slots = true;
                 }
                 Effect::StateChanged { workflow_id, state } => {
-                    refresh_flow = true;
+                    changed(workflow_id.clone());
                     refresh_slots = true;
                     if state != WorkflowState::Running {
                         self.emit(UiEvent::Activity {
@@ -999,11 +1105,30 @@ impl Shared {
                 }
             }
         }
-        if refresh_flow {
-            self.emit_workflow(workflow_id);
+        for id in &flows {
+            self.emit_workflow(id);
         }
         if refresh_slots && let Ok(repo) = self.repo_of_workflow(workflow_id) {
             self.emit_slots(&repo);
+        }
+    }
+
+    fn is_stack_owner(&self, workflow_id: &str) -> bool {
+        let core = self.core();
+        core.store
+            .workflow(workflow_id)
+            .and_then(|wf| core.store.fleet_role(&wf.slot_id))
+            .is_ok_and(|role| role.is_owner())
+    }
+
+    fn remember_told_fleet(&self, workflow_id: &str, told: &str) {
+        let core = self.core();
+        let known = core.store.fleet_told(workflow_id).ok().flatten();
+        // Most slots are never in a fleet: nothing to keep.
+        if known.as_deref().unwrap_or("none") != told
+            && let Err(e) = core.store.set_fleet_told(workflow_id, told)
+        {
+            tracing::warn!(error = %e, workflow_id, "keeping what an agent was told failed");
         }
     }
 
@@ -1093,6 +1218,13 @@ impl Shared {
         let host = slot.placement != Placement::Inside.as_str();
         if picked == Agent::Codex && !host {
             return Err(anyhow!("Codex runs only in slots on this Mac."));
+        }
+        if picked == Agent::Codex
+            && self.core().store.fleet_role(&slot.id)? != berth_core::FleetRole::None
+        {
+            return Err(anyhow!(
+                "This slot is part of a fleet, and fleets run on Claude Code for now. Take it out of the fleet first."
+            ));
         }
         if wf.state.is_busy() {
             return Err(anyhow!(

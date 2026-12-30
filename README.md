@@ -39,7 +39,8 @@ container, a VM, or anything a `slot.sh` script can produce.
 - **Review** happens one section at a time, as read-only diffs with line comments
   the agent picks up with your next prompt. Berth never shows you an editor.
 - **Agents work together.** One agent can ask for a new slot or tell another
-  slot's agent what it needs; follow-ups become slots of their own.
+  slot's agent what it needs; follow-ups become slots of their own. A **stack
+  owner** goes further: it [runs a fleet of slots](#run-a-fleet).
 - **Claude Code or Codex**, picked for each workflow: both work in the same flow,
   slots and review, each signed in its own way.
 - **Yours to shape**: slot types are scripts, connectors are a CLI and a skill,
@@ -80,6 +81,26 @@ More reference types (docker, Lima VM) live in [`slots/examples/`](slots/example
 | ⌘1–9 · ⌘⇧] / ⌘⇧[ | Go to a slot · the next / previous one |
 | ⌘⇧A | Jump to the slot that needs you |
 | ⌘K | Command palette: every action and its keys |
+
+## Run a fleet
+
+For work that splits into parts, tick **Stack owner** in New workflow, or turn it
+on for a slot you have (**⋯** in its header). Its agent starts slots for the parts
+without asking you, gives each its task, and follows up on what they report.
+
+- What those slots ask, and the findings of their code reviews, go to the stack
+  owner first. It answers what it can.
+- What only you can decide, it raises to you with a suggestion. The slot goes on
+  with the suggestion meanwhile, so nothing waits: press **A** to go through your
+  decisions when you like. Decide otherwise, and the slot changes its work.
+- The rail's **Fleets** list keeps each fleet together, its slots under their stack
+  owner, apart from the **Slots** you run yourself. A dot on either name says
+  something there waits for you. The chevron on a stack owner's row folds its fleet
+  away.
+- You can still open any slot, talk to its agent, or answer a question yourself.
+
+Fleets run on Claude Code for now. Berth doesn't limit how many slots a stack
+owner starts, and each one uses your plan or API tokens.
 
 ## Follow a pull request
 

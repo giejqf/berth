@@ -47,6 +47,8 @@ pub fn typescript() -> String {
         FileRef,
         Prompt,
         Question,
+        RoutedStatus,
+        Routed,
         FindingLevel,
         FindingAction,
         Finding,
@@ -62,6 +64,10 @@ pub fn typescript() -> String {
         MessageDirection,
         MessageStatus,
         SlotMessage,
+        FleetReportKind,
+        FleetReport,
+        FleetItem,
+        Fleet,
         Decision,
         Summary,
         OutcomeKind,
@@ -84,11 +90,15 @@ pub fn typescript() -> String {
         RequestSlotResult,
         PresentArtifactInput,
         MessageSlotInput,
+        FindingDecision,
+        AnswerSlotInput,
         FindingInput,
         PresentReviewInput,
         // messages
         ConnectorSkill,
         SessionStart,
+        FleetPart,
+        AnsweredBy,
         Agent,
         PiProvider,
         PiApi,
@@ -121,6 +131,7 @@ pub fn typescript() -> String {
         BranchCollected,
         SlotRequest,
         SlotMessageRequest,
+        SlotAnswer,
         TerminalKind,
         RoundEnded,
         SessionCost,
@@ -223,6 +234,8 @@ mod tests {
             title: Some("Fix login".into()),
             slot_messages: false,
             max_subagents: Some(2),
+            fleet: Some(FleetPart::Managed),
+            fleet_news: Some("Your stack owner is slot 1.".into()),
             agent: Agent::Pi,
             pi: Some(PiProvider {
                 base_url: "http://127.0.0.1:11434/v1".into(),
@@ -435,6 +448,7 @@ mod tests {
             body: AppToSidecar::ReviewAnswer(ReviewAnswer {
                 review_id: "rv".into(),
                 text: "1. fix it".into(),
+                by: Some(AnsweredBy::Suggestion),
             }),
         });
         let node = NodePayload::Review(Review {
@@ -451,11 +465,81 @@ mod tests {
                 note: Some("keep it, rename later".into()),
             }],
             answered_at: Some(1),
+            routed: None,
         });
         let json = node.payload_json().unwrap();
         assert_eq!(NodePayload::from_parts(node.kind(), &json).unwrap(), node);
         assert!(ToolName::PresentReview.is_terminal());
         assert!(!ToolName::PresentReview.allowed_in_subagent());
+    }
+
+    #[test]
+    fn a_fleet_goes_over_the_wire_and_into_the_flow() {
+        let msg: SidecarMessage = serde_json::from_value(serde_json::json!({
+            "id": "a",
+            "type": "slot.answer",
+            "request_id": "rq",
+            "slot": "3",
+            "decisions": [{"finding": 1, "action": "fix"}, {"finding": 2, "action": "decide", "note": "rename it"}],
+            "raise_to_user": "It changes the public API."
+        }))
+        .unwrap();
+        let SidecarToApp::SlotAnswer(a) = &msg.body else {
+            panic!("not slot.answer");
+        };
+        assert_eq!(a.input.slot, "3");
+        assert_eq!(a.input.answer, None);
+        assert_eq!(a.input.decisions.as_ref().unwrap()[1].finding, 2);
+        roundtrip_sidecar(&msg);
+        // An answer that doesn't say whose it is is the user's.
+        let parsed: AppMessage = serde_json::from_str(
+            r#"{"id":"q","type":"question.answer","question_id":"q1","text":"sqlite"}"#,
+        )
+        .unwrap();
+        let AppToSidecar::QuestionAnswer(q) = parsed.body else {
+            panic!("not question.answer");
+        };
+        assert_eq!(q.by.unwrap_or_default(), AnsweredBy::User);
+
+        let question = Question {
+            question_id: "q1".into(),
+            question: "Which store?".into(),
+            options: vec!["SQLite".into()],
+            allow_free_text: true,
+            answer: None,
+            answered_at: None,
+            routed: Some(Routed {
+                owner_slot_id: "s1".into(),
+                owner_workflow_id: "w1".into(),
+                owner_name: "Checkout".into(),
+                status: RoutedStatus::WithOwner,
+                why: None,
+                decision: None,
+                decided_at: None,
+                untold: false,
+                reminded: false,
+            }),
+        };
+        let node = NodePayload::Fleet(Fleet {
+            peer_slot_id: "s2".into(),
+            peer_workflow_id: "w2".into(),
+            peer_name: "Backend".into(),
+            item: FleetItem::Question(question),
+        });
+        let json = node.payload_json().unwrap();
+        // The store finds asks by these paths.
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["item"]["payload"]["question_id"], "q1");
+        assert_eq!(v["item"]["payload"]["routed"]["status"], "with_owner");
+        assert_eq!(NodePayload::from_parts(node.kind(), &json).unwrap(), node);
+        // Questions from before fleets have no such field.
+        let old: Question = serde_json::from_str(
+            r#"{"question_id":"q0","question":"?","options":[],"allow_free_text":true}"#,
+        )
+        .unwrap();
+        assert_eq!(old.routed, None);
+        assert!(!ToolName::AnswerSlot.is_terminal());
+        assert!(!ToolName::AnswerSlot.allowed_in_subagent());
     }
 
     #[test]

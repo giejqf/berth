@@ -4,7 +4,9 @@
 //! line with an arrow into the slot that was made, a dotted one between
 //! slots that talked. Links show quietly; those of the selected slot and
 //! the one under the pointer stand out, and are the ones sure to be drawn
-//! when the gutter has no room for all.
+//! when the gutter has no room for all. In the rail's Fleets list, where a
+//! stack owner's slots stand indented under it, lines branch from its number
+//! to theirs instead (`tree`).
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -19,7 +21,8 @@ use crate::theme::Tokens;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
-    /// `a` made `b`: one of its follow-ups, or a slot its agent asked for.
+    /// `a` made `b` (one of its follow-ups, or a slot its agent asked for),
+    /// or manages it.
     From,
     /// Their agents exchanged messages.
     Messages,
@@ -63,7 +66,14 @@ pub fn links(order: &[&SlotEntry], focus: &[String]) -> Vec<Link> {
     let mut made = Vec::new();
     let mut talked = BTreeSet::new();
     for (i, e) in order.iter().enumerate() {
-        if let Some(&p) = e.facts.from_workflow.as_deref().and_then(|f| row.get(f))
+        // A stack owner's slots hang from it, whoever made them (ADR 0043).
+        let owner = e
+            .fleet
+            .role
+            .owner()
+            .and_then(|o| order.iter().position(|e| e.slot.id == o));
+        let from = e.facts.from_workflow.as_deref();
+        if let Some(p) = owner.or_else(|| from.and_then(|f| row.get(f)).copied())
             && p != i
         {
             made.push((p, i));
@@ -148,13 +158,25 @@ pub fn describe(entry: &SlotEntry, all: &[SlotEntry]) -> Vec<String> {
             .find(|e| e.slot.id != entry.slot.id && e.workflow.as_ref().is_some_and(|w| w.id == id))
     };
     let mut out = Vec::new();
-    if let Some(from) = entry.facts.from_workflow.as_deref().and_then(showing) {
+    let fleet = &entry.fleet;
+    if let Some(owner) = &fleet.owner {
+        out.push(format!("Managed by slot {}", owner.number));
+    } else if let Some(from) = entry.facts.from_workflow.as_deref().and_then(showing) {
         out.push(format!("Follow-up of slot {}", from.slot.number));
+    }
+    let managed: Vec<String> = fleet.members.iter().map(|m| m.number.to_string()).collect();
+    match managed.as_slice() {
+        [] if fleet.role.is_owner() => out.push("Stack owner".to_owned()),
+        [] => {}
+        [one] => out.push(format!("Stack owner: manages slot {one}")),
+        many => out.push(format!("Stack owner: manages slots {}", many.join(", "))),
     }
     let made: Vec<String> = all
         .iter()
         .filter(|e| {
-            e.slot.id != entry.slot.id && e.facts.from_workflow.as_deref() == Some(w.id.as_str())
+            e.slot.id != entry.slot.id
+                && e.fleet.role.owner() != Some(entry.slot.id.as_str())
+                && e.facts.from_workflow.as_deref() == Some(w.id.as_str())
         })
         .map(|e| e.slot.number.to_string())
         .collect();
@@ -226,6 +248,60 @@ pub fn overlay(
     .size_full()
 }
 
+/// A line of the rail's Fleets list, from a stack owner to a slot it
+/// manages (their slot ids), and how far the slot's row is unfolded (0–1).
+pub struct Branch {
+    pub owner: String,
+    pub slot: String,
+    pub shown: f32,
+}
+
+/// Draws the branches of the rail's Fleets list: down from each stack
+/// owner's number and across to the number of each slot it manages, those
+/// of a slot in `focus` last, in a stronger color. They fade with a row that
+/// folds. Put it where [`overlay`] goes.
+pub fn tree(
+    branches: Vec<Branch>,
+    tiles: Tiles,
+    focus: Vec<String>,
+    t: &Tokens,
+) -> impl IntoElement {
+    let (quiet, strong) = (t.border_strong, t.text3);
+    canvas(
+        |_, _, _| {},
+        move |_, (), window, _| {
+            let tiles = tiles.borrow();
+            let lit = |b: &Branch| focus.contains(&b.owner) || focus.contains(&b.slot);
+            for on in [false, true] {
+                let color = if on { strong } else { quiet };
+                for b in branches.iter().filter(|b| lit(b) == on) {
+                    if let (Some(owner), Some(slot)) = (tiles.get(&b.owner), tiles.get(&b.slot)) {
+                        branch(window, owner, slot, color.opacity(b.shown));
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// One branch: down from under `owner`'s number, rounded into `slot`'s.
+fn branch(window: &mut Window, owner: &Bounds<Pixels>, slot: &Bounds<Pixels>, color: Hsla) {
+    let (x, y) = (owner.center().x, slot.center().y);
+    let r = px(4.);
+    let mut line = PathBuilder::stroke(px(1.5));
+    line.move_to(point(x, owner.bottom() + px(GAP)));
+    line.line_to(point(x, y - r));
+    line.curve_to(point(x + r, y), point(x, y));
+    line.line_to(point(slot.left() - px(GAP), y));
+    if let Ok(path) = line.build() {
+        window.paint_path(path, color);
+    }
+}
+
 /// One link: a bracket in its lane from `a`'s number to `b`'s, rounded at
 /// the turns; solid with an arrow into `b` for [`LinkKind::From`], dotted
 /// for [`LinkKind::Messages`].
@@ -272,12 +348,15 @@ fn paint(window: &mut Window, l: &Link, a: &Bounds<Pixels>, b: &Bounds<Pixels>, 
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use berth_core::{MessagePeer, Slot, SlotState, Workflow, WorkflowFacts, WorkflowState};
+    use berth_core::{
+        FleetMember, FleetRole, MemberStatus, MessagePeer, Slot, SlotState, Workflow,
+        WorkflowFacts, WorkflowState,
+    };
     use berth_protocol::{Origin, OriginKind};
 
-    fn entry(n: u32, from: Option<u32>, peers: &[u32]) -> SlotEntry {
+    pub fn entry(n: u32, from: Option<u32>, peers: &[u32]) -> SlotEntry {
         let wf = |n: u32| format!("w{n}");
         SlotEntry {
             slot: Slot {
@@ -300,6 +379,8 @@ mod tests {
                 number: n,
             },
             window_id: None,
+            fleet: berth_core::FleetView::default(),
+            folded: false,
             workflow: Some(Workflow {
                 id: wf(n),
                 slot_id: format!("s{n}"),
@@ -428,5 +509,42 @@ mod tests {
             ["Follow-up of slot 3", "2 messages with slot 1"]
         );
         assert_eq!(describe(&all[2], &all), ["Follow-up in slot 2"]);
+    }
+
+    /// Slot 1 manages the others (ADR 0043).
+    pub fn fleet(others: Vec<(SlotEntry, MemberStatus)>) -> Vec<SlotEntry> {
+        let member = |e: &SlotEntry, status| {
+            let mut m = FleetMember::new(&e.slot, e.workflow.as_ref(), &e.facts);
+            m.status = status;
+            m
+        };
+        let mut owner = entry(1, None, &[]);
+        owner.fleet.role = FleetRole::Owner;
+        owner.fleet.members = others.iter().map(|(e, s)| member(e, *s)).collect();
+        let as_owner = member(&owner, MemberStatus::Idle);
+        let mut all = vec![owner];
+        all.extend(others.into_iter().map(|(mut e, _)| {
+            e.fleet.role = FleetRole::Managed("s1".into());
+            e.fleet.owner = Some(as_owner.clone());
+            e
+        }));
+        all
+    }
+
+    #[test]
+    fn a_stack_owner_and_its_slots_share_a_line() {
+        // Slot 2 was started by the owner, slot 3 joined its fleet later.
+        let all = fleet(vec![
+            (entry(2, Some(1), &[]), MemberStatus::Working),
+            (entry(3, None, &[]), MemberStatus::Done),
+        ]);
+        let order: Vec<&SlotEntry> = all.iter().collect();
+        assert_eq!(
+            short(&links(&order, &[])),
+            [(LinkKind::From, 0, 1, 0), (LinkKind::From, 0, 2, 0)]
+        );
+        assert_eq!(describe(&all[0], &all), ["Stack owner: manages slots 2, 3"]);
+        assert_eq!(describe(&all[1], &all), ["Managed by slot 1"]);
+        assert_eq!(describe(&all[2], &all), ["Managed by slot 1"]);
     }
 }

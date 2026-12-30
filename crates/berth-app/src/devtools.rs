@@ -12,6 +12,7 @@
 //! escape                      # close the top dialog/sheet
 //! thought Title | body        # create a workflow from a thought
 //! codex_thought Title | body  # … on Codex (ADR 0038)
+//! owner_thought Title | body  # … in a slot that is a stack owner (ADR 0043)
 //! prompt text                 # send a prompt to the selected workflow
 //! answer text                 # answer the pending question (bypasses the card)
 //! keys 2 enter                # type keystrokes into the focused element
@@ -31,8 +32,8 @@
 //! mouse_down 120 200          # press the left button at window coordinates (drags too:
 //! mouse_move -200 300         #   moves may leave the window, as a real drag does)
 //! mouse_up -200 300
-//! hover 400 700 cmd          # move with no button down; a trailing `cmd` (any mouse
-//!                             #   command) holds ⌘
+//! hover 400 700 cmd          # move with no button down; a trailing `cmd` or `alt`
+//!                             #   (any mouse command) holds ⌘ or ⌥
 //! swipe -160 [x y]            # two fingers sideways on the trackpad (negative: content
 //! swipe_hold -160             #   pushed left), let go; _hold keeps them down for a shot
 //! swipe_end                   #   and _end lifts them
@@ -84,7 +85,8 @@ pub fn start(cx: &mut App) {
                         window.close_sheet(cx);
                     });
                 }),
-                "thought" | "codex_thought" => cx.update(|cx| {
+                // `owner_thought`: its slot is a stack owner (ADR 0043).
+                "thought" | "codex_thought" | "owner_thought" => cx.update(|cx| {
                     let (title, body) = arg.split_once('|').unwrap_or((arg, ""));
                     if let Some(state) = ui::first_repo_state(cx) {
                         let s = state.read(cx);
@@ -103,6 +105,7 @@ pub fn start(cx: &mut App) {
                             },
                             from_workflow: None,
                             agent: (cmd == "codex_thought").then_some(berth_protocol::Agent::Codex),
+                            role: (cmd == "owner_thought").then_some(berth_core::FleetRole::Owner),
                         }));
                     }
                 }),
@@ -651,6 +654,30 @@ fn fake_live(preset: &str, cx: &mut App) {
                 branch_summaries: Default::default(),
             },
         )],
+        // Two of the `fleet` seed's slots at work (ADR 0043).
+        "fleet" => ["Migrate existing JSON", "CLI flags"]
+            .into_iter()
+            .map(|title| {
+                let activity = RoundActivity {
+                    started_at: now - 95_000,
+                    title: Some("Editing `main.rs`".into()),
+                    status: None,
+                    status_since: now - 8_000,
+                    steps: vec![step(
+                        "f1",
+                        "Editing `main.rs`",
+                        "Edited `main.rs`",
+                        20,
+                        None,
+                    )],
+                    tool_calls: 6,
+                    subagents: 0,
+                    branch_steps: Default::default(),
+                    branch_summaries: Default::default(),
+                };
+                (title, activity)
+            })
+            .collect(),
         _ => vec![(
             "Migrate config to TOML",
             RoundActivity {
@@ -686,6 +713,11 @@ fn fake_live(preset: &str, cx: &mut App) {
             };
             wf.state = berth_core::WorkflowState::Running;
             let id = wf.id.clone();
+            for m in s.slots.iter_mut().flat_map(|e| &mut e.fleet.members) {
+                if m.workflow_id.as_ref() == Some(&id) {
+                    m.status = berth_core::MemberStatus::Working;
+                }
+            }
             if let Some(v) = s.views.get(&id) {
                 let mut v = (**v).clone();
                 v.workflow.state = berth_core::WorkflowState::Running;
@@ -831,8 +863,10 @@ fn mouse(cmd: &str, arg: &str, cx: &mut App) {
         return;
     };
     let position = point(px(x), px(y));
+    let held = arg.split_whitespace().last();
     let modifiers = Modifiers {
-        platform: arg.split_whitespace().last() == Some("cmd"),
+        platform: held == Some("cmd"),
+        alt: held == Some("alt"),
         ..Modifiers::default()
     };
     let event = match cmd {
@@ -905,6 +939,14 @@ fn dispatch(name: &str, cx: &mut App) {
         "MergeAllWindows" => Box::new(keymap::MergeAllWindows),
         "CloseWindow" => Box::new(keymap::CloseWindow),
         "RewindConversation" => Box::new(keymap::RewindConversation),
+        "ShowDecisions" => Box::new(keymap::ShowDecisions(None)),
+        "ToggleStackOwner" => Box::new(keymap::ToggleStackOwner),
+        "ToggleFleets" => Box::new(keymap::ToggleFleets),
+        "FoldFleet" => Box::new(keymap::FoldFleet),
+        "FoldFleets" => Box::new(keymap::FoldFleets),
+        "NewFleet" => Box::new(keymap::NewFleet),
+        "LeaveFleet" => Box::new(keymap::LeaveFleet),
+        "FocusAnswer" => Box::new(keymap::FocusAnswer),
         "NextFinding" => Box::new(keymap::NextFinding),
         "NextChoice" => Box::new(keymap::NextChoice),
         "WriteDecision" => Box::new(keymap::WriteDecision),

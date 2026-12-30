@@ -43,7 +43,8 @@ If a design decision is not here, it has not been made. Record new decisions her
    windows, each showing a group of its slots; a window never shows another repo's
    (ADR 0011). What crosses slots is a follow-up ("create slot from follow-up") or a
    message between their agents (`message_slot`, ADR 0021): each workflow keeps its
-   own checkout, branch and session, and acts on a message in its own slot.
+   own checkout, branch and session, and acts on a message in its own slot. In a
+   fleet, one slot's agent also starts other slots and answers for them (ADR 0043).
 8. **License: MIT.** Dependencies must be MIT/Apache-2.0/BSD-compatible. The Claude
    Agent SDK and Claude Code are Anthropic's and not open source: Berth.app never
    ships them; it downloads the exact version it was built against from npm on
@@ -63,6 +64,9 @@ If a design decision is not here, it has not been made. Record new decisions her
 | **Origin** | What sparked the workflow: a GitHub issue/PR, a Linear issue, a PostHog error, a user thought, or a follow-up from another workflow. |
 | **Outcome** | How the workflow ends — usually a PR. Workflow is closed after an Outcome. |
 | **Branch** | A subagent's lane in the event flow. Opens at a `SubagentSpawn` node and closes at a `CollectResults` node on the main lane. Depth 1 today (neither Claude Code's subagents nor Pi's can spawn subagents); modeled as a tree anyway. |
+| **Fleet** | A stack owner and the slots it manages (ADR 0043). |
+| **Stack owner** | A slot whose agent starts and manages other slots of the repo without the user's approval, and answers what they ask; it raises to the user what it can't decide, with a suggestion the slot goes on with. |
+| **Managed slot** | A slot in a fleet: its questions and review findings go to its stack owner first, and what it finishes is reported to it. Never a stack owner itself. |
 | **Message** | What one slot's agent tells another slot's in the same repo (`message_slot`): a bug in its part, an interface it needs. It joins or starts that agent's round, or waits for the user (ADR 0021). |
 | **Finding** | One issue in a code review the agent presents (`present_review`): a level (high, mid, low), a one-line title, the detail, where it is, and a suggested action (fix, dismiss, decide). The user picks the action for each; decide means they say what to do. |
 | **Gate** | Anything the repo wants to run before a PR (tests, lint, typecheck). Not a Berth concept; just commands run through the slot's `exec`. |
@@ -131,6 +135,7 @@ berth/
 │   │     src/ui/                GPUI views; src/theme.rs, src/keymap.rs
 │   │     src/devtools.rs        feature `devtools`: scripted autopilot + window screenshots
 │   │     src/seed.rs            feature `devtools`: the design's scenarios (`BERTH_DEV_SEED`)
+│   │     src/ui/fleet.rs        a fleet's cards and band; ui/decisions.rs what it left to the user
 │   │     src/ui/kit.rs          design-system primitives (type, chips, buttons, fields, icons)
 │   │     src/ui/terminal/       the terminal panel: PTY + grid (alacritty_terminal), keys, colors
 │   │     assets/icons/berth/    the design's Lucide glyphs at their stroke widths (ISC)
@@ -217,8 +222,8 @@ The event flow is the primary UI. It is an ordered list of **nodes** per workflo
 | Node | Source | Payload |
 |---|---|---|
 | `Origin` | App (user picks) or agent (`record_origin` not needed — app sets it at creation) | `{ kind: gh_issue \| gh_pr \| linear \| posthog \| thought \| follow_up \| session, ref, title, body, custom_prompt, url? }` (`session`: a Claude Code session opened from the history, `ref` its id) — `url` (from the picked item) is where it lives; the Origin node and the New workflow list link to it |
-| `Prompt` | User | `{ text, review_comments?: [ReviewComment], attachments?: [FileRef] }` |
-| `Question` | Agent (`ask_user`) or user (free-text question in a Prompt is just a Prompt) | `{ question, options?, allow_free_text, answer?, answered_at? }` |
+| `Prompt` | User | `{ text, review_comments?: [ReviewComment], attachments?: [FileRef], decision? }` — `decision`: written by Berth for the user, who decided something a stack owner had raised otherwise (ADR 0043) |
+| `Question` | Agent (`ask_user`) or user (free-text question in a Prompt is just a Prompt) | `{ question, options?, allow_free_text, answer?, answered_at?, routed? }` — `routed` in a managed slot: `{ owner_*, status: with_owner \| answered \| raised \| kept \| changed \| returned \| withdrawn, why?, decision?, decided_at? }` (ADR 0043) |
 | `Decision` | Agent (`record_decision`) | `{ title, rationale, affects: [path], reversible }` |
 | `Summary` | Agent (`write_summary`) | `{ done: [string], remaining: [string], follow_ups: [FollowUp], notes? }` — **ends a section** |
 | `Outcome` | Agent (`record_outcome`) | `{ kind: pr \| commit \| branch \| claude_artifact \| none, ref, summary, follow_ups: [FollowUp], title? }` — **ends the workflow**; `claude_artifact`: a page the agent published to claude.ai with Claude Code's `Artifact` tool, `ref` its link, `title` from the publish (ADR 0020) |
@@ -233,7 +238,8 @@ The event flow is the primary UI. It is an ordered list of **nodes** per workflo
 | `Command` | App (a round that was a slash command Claude Code ran by itself) | `{ command, output }` — what the command printed, markdown (`/context`, `/usage`); ADR 0015 |
 | `Compacted` | Sidecar (from a `compact_boundary`) | `{ trigger: manual \| auto, pre_tokens, post_tokens? }` — Claude Code compacted the conversation (`/compact`, or on its own as the window filled) |
 | `Message` | App (an agent's `message_slot`) | `{ message_id, direction: sent \| received, peer_slot_id, peer_workflow_id, peer_name, text, hop, status: woke \| joined \| held \| released \| dismissed, held_because?, settled_at? }` — one in each slot's flow, same `message_id` (ADR 0021) |
-| `Review` | Agent (`present_review`) | `{ review_id, summary?, findings: [Finding], answered_at? }`, `Finding = { level: low \| mid \| high, title, detail, path?, line?, suggested: fix \| dismiss \| decide, choice?, note? }` — code review findings; `choice` (and `note`, for decide) once the user sent their decisions |
+| `Fleet` | App (a managed slot's ask or report, in its stack owner's flow) | `{ peer_slot_id, peer_workflow_id, peer_name, item: Question \| Review \| Report }`, `Report = { kind: summary \| reply \| outcome \| failed \| decision, text }` (ADR 0043) |
+| `Review` | Agent (`present_review`) | `{ review_id, summary?, findings: [Finding], answered_at?, routed? }`, `Finding = { level: low \| mid \| high, title, detail, path?, line?, suggested: fix \| dismiss \| decide, choice?, note? }` — code review findings; `choice` (and `note`, for decide) once the user sent their decisions |
 
 `FollowUp = { id, title, description }`. Each follow-up renders a **"Create slot from
 this"** button that starts a new workflow with `Origin.kind = follow_up`.
@@ -278,6 +284,8 @@ request_slot    { name, purpose, from_follow_up?: string }
      the slot row exists; provisioning continues in the background. Closing the
      confirmation any other way declines; it waits behind an open dialog, nothing
      replaces it, and it goes away (unanswered) when the round ends (ADR 0013).
+     A stack owner's is made at once, without the user, and managed by it; the
+     result has its number too. Not offered to a managed slot (ADR 0043).
 
 present_artifact { path, title, description? }
   → non-blocking, not terminal, not available to subagents. Emits Artifact node.
@@ -289,7 +297,15 @@ message_slot    { to, message }
      Tells another slot's agent something (`to`: its number, "slot 2", name or title;
      the session context lists the other slots by number). The result says
      whether it joined that agent's round, woke it, or is held for the user (ADR 0021).
-     Not offered when Settings turns messages between slots off (ADR 0032).
+     Not offered when Settings turns messages between slots off (ADR 0032), but
+     within a fleet it always is, and nothing holds a message there (ADR 0043).
+
+answer_slot     { slot, answer?, decisions?: [{ finding, action, note? }], raise_to_user? }
+  → Only for a stack owner. Answers what a slot it manages asked: `answer` for a
+     question, `decisions` for review findings (one left out goes as its agent
+     suggested). With `raise_to_user` (what the user has to decide, and why) the
+     answer is a suggestion: the slot goes on with it, the user decides later.
+     Waits only for the app to route it; not terminal, not available to subagents.
 
 present_review  { findings: [{ level, title, detail, path?, line?, suggested }], summary? }
   → BLOCKS until the app sends review.answer. Terminal, like ask_user; not
@@ -327,6 +343,10 @@ A round must end with **exactly one** terminal tool call.
   pending `ask_user` counts as the round's terminal call; an *answered* one does not,
   so the resumed round still ends with its own terminal call (ADR 0001).
   `present_review` works the same way, its decisions in place of the answer (ADR 0008).
+- In a managed slot both go to the stack owner first; its answer resumes the round
+  just as the user's does. The stack owner's own rounds follow the rules above:
+  `answer_slot` is not terminal, and one that ends with slots waiting is reminded
+  once, then what they asked goes to the user (ADR 0043).
 - If the sidecar died while a question was pending, the answer is sent as a new turn
   ("Earlier you asked: … My answer: …") on a resumed session; review decisions too
   ("Earlier you presented code review findings. My decisions: …").
@@ -789,9 +809,11 @@ repos            id, path, default_slot_type, created_at
 slots            id, repo_id, type, name, custom_name, state, state_detail, checkout_path, placement, branch,
                  base_ref, created_at, model, effort, window_id, number,
                  codex_model, codex_effort    # its model and effort for Codex conversations (ADR 0038)
+                 fleet, owner_slot_id         # a stack owner; the stack owner that manages it (ADR 0043)
 workflows        id, slot_id, origin_json, state, claude_session_id, section_no, total_cost_usd, last_error,
                  created_at, closed_at, resume_at, opened_at, context_json, resume_drops, status, status_at,
                  from_workflow_id    # the workflow it came from: a follow-up of it, or a slot its agent asked for
+                 fleet_told          # what the conversation was last told of its slot's part in a fleet
 rounds           id, workflow_id, section_no, started_at, ended_at, terminal_kind, nudges, cost_usd, duration_ms,
                  turn_uuid, hop
 branches         id, workflow_id, spawn_round_id, collect_round_id, parent_branch_id, parent_tool_use_id,
@@ -813,7 +835,8 @@ settings         key, value          # last_repo, recent_repos, model, models, q
                                      # (ADR 0023, ADR 0025), trusted_slot_types (ADR 0028),
                                      # slot_messages, max_subagents (ADR 0032), openai_agent (ADR 0033),
                                      # update_check, update_skipped, update_checked_at (ADR 0036),
-                                     # default_agent, codex_models, codex_quota, codex_account (ADR 0038)
+                                     # default_agent, codex_models, codex_quota, codex_account (ADR 0038),
+                                     # fleet_folded:<slot_id> (ADR 0043)
 ```
 
 Timestamps are unix epoch milliseconds. `nodes.raw_first/raw_last` are `raw_events.id`
@@ -842,7 +865,8 @@ from `berth-protocol`; the list below is the contract, the Rust types are the tr
 **App → sidecar**
 ```
 session.start    { workflow_id, cwd, system_prompt, env, allowed_tools, connector_skills, model?, effort?, title?, agent, pi?,   # agent: claude | pi | codex
-                   slot_messages, max_subagents? }   # Settings' limits (ADR 0032): message_slot offered; subagents at once, 0 = none
+                   slot_messages, max_subagents?,   # Settings' limits (ADR 0032): message_slot offered; subagents at once, 0 = none
+                   fleet?, fleet_news? }   # its part in a fleet, owner | managed; what changed since it was last told, said with the next turn (ADR 0043)
 session.resume   { workflow_id, claude_session_id, resume_at?, drops_turn?, cwd, … }   # resume_at: a rewind (ADR 0009); drops_turn: its one turn (ADR 0016)
 session.turn     { text, attachments?: [{ path, mime }], uuid? }   # a Prompt or nudge; images become image blocks; uuid: the turn's in the transcript; during a round it joins it (ADR 0018)
 session.background { tool_use_id? }   # move running foreground tool calls to the background (ADR 0016)
@@ -851,12 +875,12 @@ task.read        { task_id }   # the end of a command's or monitor's output; ans
 sessions.rename  { session_id, title, dir }   # no session needed: retitle it in Claude Code's history
 session.interrupt
 session.stop
-question.answer  { question_id, text }
-slot_request.resolved { request_id, approved, slot_id? }
-slot_message.sent { request_id, ok, text }   # where a message_slot call went: the tool's result (ADR 0021)
+question.answer  { question_id, text, by? }   # by: user (the default) | owner | suggestion (ADR 0043)
+slot_request.resolved { request_id, approved, slot_id?, number?, error? }   # error: it couldn't be made
+slot_message.sent { request_id, ok, text }   # where a message_slot or answer_slot call went: the tool's result (ADR 0021)
 sessions.list    { dir }   # no session needed: the repo's Claude Code sessions (ADR 0010)
 session.configure { model, effort }   # mid-session switch; null = default (ADR 0007)
-review.answer    { review_id, text }  # the decisions on a review's findings, as the agent reads them
+review.answer    { review_id, text, by? }  # the decisions on a review's findings, as the agent reads them
 ```
 
 **Sidecar → app**
@@ -871,6 +895,7 @@ branch.spawned   { branch_id, parent_tool_use_id, parent_branch_id?, agent_name,
 branch.collected { branch_id, result_text, status, duration_ms, cost_usd, tool_calls, touched_files }
 slot.request     { request_id, … }
 slot.message     { request_id, to, message }   # message_slot: the app routes it (ADR 0021)
+slot.answer      { request_id, slot, answer?, decisions?, raise_to_user? }   # a stack owner's answer_slot (ADR 0043)
 round.ended      { terminal_kind, cost_usd, duration_ms, nudges, last_text? }
 session.cost     { total_usd }
 session.error    { message, fatal }
@@ -909,7 +934,7 @@ settles nothing (ADR 0013).
   `ui::RepoState` (its slots, selection, workflow views, activity, diffs, comments).
   Drag a slot's row (or strip dot) out of the window to open it in a new window where
   it is dropped, or onto another window of the repo to move it there; drag the rail's
-  **Slots** header onto another window to merge all of this window's slots into it.
+  header (**Slots**, **Fleets**) onto another window to merge all of this window's slots into it.
   While dragging, the window it would land in is outlined with what dropping does,
   and the window it came from says what releasing does (`ui/windows.rs`: GPUI keeps
   sending the pointer to the window a drag started in, which finds the window under
@@ -938,7 +963,23 @@ settles nothing (ADR 0013).
   what must keep its size `flex_none`, rows of buttons wrap, and a sentence with keys
   in it is one text (`kit::keyed`), not a row of pieces; a footer's key hints wrap
   between hints, each key with its words (`kit::key_hints`).
-- The rail groups slots by what they need: **Needs you** (a question, an idle workflow
+- The rail has two lists, side by side in its header (`RailTab`, ADR 0043): **Slots**,
+  those on their own, and **Fleets**, each stack owner with the slots it manages
+  indented under it, a line branching from its number to theirs. A click shows a list
+  and changes no selection; so do ← → with the rail focused, and ⌥⌘F, which opens a
+  collapsed rail too. The rail follows the selected slot into its list, and a dot on
+  the other list's name says something in it waits for the user. Fleets stand in their
+  stack owners' number order and don't move as states change; + there is **New fleet**
+  (New workflow with Stack owner on; also ⌘K, the menu bar). A fleet **folds** to its
+  stack owner's row: the chevron at the row's end, Space with the rail focused, the row's
+  context menu (Fleet) or ⌘K; ⌥-click, ⌘K and the menu bar fold or open every fleet.
+  Folded, the row says how many slots are under it (in place of the layers glyph), with
+  a dot when one out of sight needs the user. They are left out of the rail, the strip (which says "+3"), next /
+  previous slot and swiping, but for the selected one (`repo_state::rail_rows`). Every
+  window of the repo and the next launch keep it (`settings.fleet_folded:<slot_id>`). A slot whose stack owner is
+  in another window says which. Next / previous slot and swiping go through both lists,
+  Slots first. The collapsed strip shows both, a line above each fleet.
+  Slots are grouped by what they need: **Needs you** (a question, an idle workflow
   awaiting its next prompt, a message held for the user, a failed slot), **Working**, **Ready to review** (idle after
   a summary), **TODO**, **Done**, **Archived**; by number within a group. The user may set a
   conversation's status by hand (ADR 0024): TODO (parked for later; only ever set by
@@ -951,7 +992,9 @@ settles nothing (ADR 0013).
   its header fixed above the Command palette, and starts folded in every window: the
   header counts its slots, and a click on it (or ⌘K's Show or hide the archived slots)
   opens them upward above it, in number order, until the app quits; past half the
-  rail they scroll. Folded, its slots are left out of the rail, the strip, next /
+  rail they scroll. Each list has its own; a fleet goes there whole with its stack
+  owner, once none of its slots works or needs the user (`repo_state::put_away`).
+  Folded, its slots are left out of the rail, the strip, next /
   previous slot and swiping (`RepoState::rail_shown`), but for the selected one,
   which stays above the header; ⌘1–9 still go to them. No links are drawn to archived
   slots. The collapsed strip has the same at its foot: the archive glyph and a count,
@@ -967,16 +1010,17 @@ settles nothing (ADR 0013).
   there, before it nothing happens. One slot per swipe; a swipe read as sideways
   doesn't scroll the flow, and its momentum, a mouse's wheel and vertical scrolls
   stay the flow's. **Links** (ADR 0027, `ui/slot_links.rs`): lines in the
-  gutter left of the tiles join related slots, in the rail and the strip alike: solid,
+  gutter left of the tiles join related slots, in the rail's Slots and the strip alike: solid,
   with an arrow into it, from a slot to one made from it (one of its follow-ups, or a
-  slot its agent asked for; `workflows.from_workflow_id`), dotted between slots whose
+  slot its agent asked for; `workflows.from_workflow_id`) and from a stack owner to the
+  slots it manages (ADR 0043), dotted between slots whose
   agents exchanged messages. A slot and all it made share one line, as do a slot in
   focus and those it talked to; lines that overlap take lanes side by side (three),
   never one lane together. They show quietly; the selected slot's and the hovered
   row's stand out and take lanes first, so they are always drawn, and a line no lane
   is left for isn't. The tile's tooltip says them in words ("Follow-up of
   slot 3", "2 messages with slot 3"), and a follow-up's Origin node says whose it is,
-  with Go to slot. Only slots shown in the same window are joined. The second line says what is happening
+  with Go to slot. Only slots shown in the same list are joined. The second line says what is happening
   (the live round's current step from `berth_core::activity`, "Asked a question · 40s
   ago", "Review: 5 findings to decide · 1m ago", "Replied · 1m ago", "Message from
   slot 1 · 1m ago", "Committed · 1 follow-up", "Artifact published"; after a reply the slot needs you, not a review); while
@@ -1292,6 +1336,26 @@ settles nothing (ADR 0013).
   closed or not yet started workflow) has **Send to agent** and **Dismiss**, and puts
   its slot under Needs you. `ui/nodes.rs` `message`, `backend/messages.rs`,
   `berth_core::messages`.
+- **Fleets** (ADR 0043; `berth_core::fleet`, `berth-core/src/engine/fleet.rs`,
+  `backend/fleet.rs`, `ui/fleet.rs`, `ui/decisions.rs`): a slot becomes a stack owner in
+  New workflow (the **Stack owner** checkbox, Claude Code only), or by More, the rail's
+  context menu (Fleet), ⌘K or the menu bar; the context menu also puts a slot under a
+  stack owner, and More takes it out. A stack owner has the layers glyph in the rail and
+  a **band** under its header: the slots it manages with what each is up to (by number
+  alone past four; a click goes there) and **N decisions for you** (A). A managed
+  slot's header says "Managed by slot N", and the rail's Fleets has it under its stack owner.
+  Slots a stack owner starts open in its window without being selected. In the stack
+  owner's flow each question and review of its slots is a card: waiting for its agent
+  (**Answer it yourself** takes it over), answered, or **Your call** with why it was
+  raised and what was suggested (**Keep suggestion**, **Decide…**); sections, replies,
+  outcomes and failures are cards too. The slot's own flow shows the same card while
+  its question is with the stack owner or raised. **Decisions for you** (A, ⌘K, the
+  band) goes through what was raised, one at a time with ‹ ›: the options, or each
+  finding's Fix | Dismiss | Decide, start on the suggestion; ↩ keeps it or sends what
+  was picked instead, esc leaves it for later. A slot that waits on its stack owner is
+  Working ("Asked the owner"), as is a stack owner between rounds while its slots
+  work ("Waiting on 2 slots"); what it raised makes it Needs you, or, while it
+  works, a count on its row. A fleet's slot can't change its agent.
 - **What agents may do beyond their slot** (ADR 0032, `berth_core::policy`): Settings ›
   Messages between slots is Always allow (no loop guard), Limited (the guard, the
   default) or Disabled (no `message_slot`, and the session context lists no other
@@ -1326,7 +1390,7 @@ settles nothing (ADR 0013).
   goes to the field); in a terminal, the arrow while its program takes the mouse
   (shift brings the I-beam back). A URL in the composer with ⌘ down, the pointing
   hand. A resize edge keeps its cursor for the whole drag.
-  A dragged slot shows the arrow; the rail's Slots header an open hand, closed
+  A dragged slot shows the arrow; the rail's header an open hand beside its lists' names, closed
   while dragged (GPUI holds a dragged element's base cursor across the window).
 - Theme tokens in `berth-app/src/theme.rs`; light/dark follow the system unless
   Settings › Appearance picks one (setting `theme`). Views use `ui/kit.rs` primitives
@@ -1372,7 +1436,7 @@ settles nothing (ADR 0013).
   that overflows is clamped.
 - Feature `devtools` (dev only): `BERTH_DEV_SCRIPT` drives the live UI and
   `BERTH_DEV_SHOTS` receives window screenshots (see `src/devtools.rs`).
-  `BERTH_DEV_SEED=question|working|review|comments|done|artifact|findings|usage-api|commands|links|links-crowded|empty|welcome` seeds the
+  `BERTH_DEV_SEED=question|working|review|comments|done|artifact|findings|usage-api|commands|links|links-crowded|fleet|empty|welcome` seeds the
   design's scenario into a fresh `BERTH_HOME` (`src/seed.rs`), so screenshots line up
   with the design artboards. Use it to check UI changes without a human.
   `BERTH_DEV_SLOW_MOTION=<factor>` stretches every animation so a shot can catch
@@ -1390,7 +1454,7 @@ settles nothing (ADR 0013).
   update reminder's), `windows` logs them
   all, and `mouse_down`/`mouse_move`/`mouse_up <x> <y>` drive real drags (positions
   may leave the window, as a drag between windows does); `hover <x> <y>` moves with
-  no button down, and a trailing `cmd` on any of them holds ⌘. `provider <base url>
+  no button down, and a trailing `cmd` or `alt` on any of them holds ⌘ or ⌥. `provider <base url>
   <key|-> <model>…` runs agents on an OpenAI-compatible API (`provider claude` goes
   back); with a scripted server standing in for the model, a real session runs
   without spending tokens (ADR 0023). `provider_context <model> <tokens>` sets a
@@ -1542,4 +1606,6 @@ owns it? what node type does it produce?
   Model APIs other than OpenAI's Responses and Chat Completions (Gemini's
   own); passing reasoning back to a provider beyond the tool loop under way
   (ADR 0037).
+- Fleets (ADR 0043) on Pi or Codex, or across repos; nested ones; a managed slot
+  based on another slot's branch; a limit on how many slots a stack owner starts.
 

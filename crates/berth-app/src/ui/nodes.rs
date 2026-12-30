@@ -12,7 +12,7 @@ use berth_core::{BranchState, Node, SlotState, WorkflowState, WorkflowView};
 use berth_protocol::{
     Artifact, CompactTrigger, Compacted, Decision, FollowUp, Handover, MessageDirection,
     MessageStatus, NodePayload, Origin, OriginKind, Outcome, OutcomeKind, Prompt, Question,
-    Refusal, Reopened, Reply, Review, Rewind, SlotMessage, Summary,
+    Refusal, Reopened, Reply, Review, Rewind, Routed, SlotMessage, Summary,
 };
 use std::f32::consts::FRAC_PI_2;
 
@@ -24,6 +24,9 @@ use gpui::{
 use gpui_base::motion::MotionReveal;
 
 use super::answer_card::AnswerCard;
+use super::fleet::{
+    Ask, fleet_row, own_row, owner_counts, owner_decided, returned_text, settled_by,
+};
 use super::flow_view::FlowView;
 use super::kit::{
     Btn, Size, Tone, TypeExt as _, caption, clock, dot, dur, file_chip, icon, link, plural,
@@ -92,11 +95,11 @@ pub struct RowCtx {
 /// in an open subagent lane (its 3px rail and 12px gap, the 22px indent of
 /// its contents and their own 22px).
 const PLAIN: f32 = 38.;
-const CARD: f32 = PLAIN + 30.;
+pub(super) const CARD: f32 = PLAIN + 30.;
 const LANE: f32 = PLAIN + 15. + 22. + 22.;
 
 /// The 24px glyph circle in the gutter.
-fn glyph(bg: Hsla, content: impl IntoElement) -> Div {
+pub(super) fn glyph(bg: Hsla, content: impl IntoElement) -> Div {
     div()
         .size(px(24.))
         .flex_none()
@@ -109,7 +112,12 @@ fn glyph(bg: Hsla, content: impl IntoElement) -> Div {
 }
 
 /// Gutter + content. `line` draws the rail down to the next row.
-fn row(t: &Tokens, glyph: impl IntoElement, line: bool, content: impl IntoElement) -> Div {
+pub(super) fn row(
+    t: &Tokens,
+    glyph: impl IntoElement,
+    line: bool,
+    content: impl IntoElement,
+) -> Div {
     div()
         .flex()
         .flex_row()
@@ -152,7 +160,7 @@ fn title_line(
         }))
 }
 
-fn details_link(t: &Tokens, node: &Node, ctx: &RowCtx) -> Option<AnyElement> {
+pub(super) fn details_link(t: &Tokens, node: &Node, ctx: &RowCtx) -> Option<AnyElement> {
     node.raw_first?;
     let backend = ctx.backend.clone();
     let (wf, id) = (node.workflow_id.clone(), node.id.clone());
@@ -260,6 +268,7 @@ fn node_row(t: &Tokens, node: &Node, ctx: &RowCtx, line: bool, cx: &mut App) -> 
         NodePayload::Refusal(r) => refusal(t, node, r, line),
         NodePayload::Reply(r) => reply(t, node, r, ctx, line),
         NodePayload::Message(m) => message(t, node, m, ctx, line),
+        NodePayload::Fleet(f) => fleet_row(t, node, f, ctx, line),
         // Spawn/Collect are folded into their group; never laid out alone.
         NodePayload::SubagentSpawn(_) | NodePayload::CollectResults(_) => div(),
     }
@@ -484,7 +493,11 @@ fn prompt(t: &Tokens, node: &Node, p: &Prompt, ctx: &RowCtx, line: bool) -> Div 
         .flex()
         .items_baseline()
         .gap(px(8.))
-        .child(div().semibold().child("You"))
+        .child(
+            div()
+                .semibold()
+                .child(if p.decision { "Your decision" } else { "You" }),
+        )
         .child(
             div()
                 .ty(ty::META)
@@ -1485,7 +1498,24 @@ fn first_line(s: &str, fallback: &str) -> String {
 
 // ---- questions ----
 
+/// Why a managed slot's question or review comes to the user after all: the
+/// stack owner couldn't take it (ADR 0043).
+fn returned_note(t: &Tokens, routed: Option<&Routed>) -> Option<Div> {
+    let r = routed.filter(|r| r.why.is_some())?;
+    Some(
+        div()
+            .px(px(14.))
+            .pt(px(10.))
+            .ty(ty::META)
+            .text_color(t.text2)
+            .child(returned_text(r, "This one is yours to answer.")),
+    )
+}
+
 fn question(t: &Tokens, node: &Node, q: &Question, ctx: &RowCtx, line: bool, _cx: &mut App) -> Div {
+    if let Some(row) = own_row(t, node, Ask::Question(q), ctx, line) {
+        return row;
+    }
     let pending = ctx
         .view
         .pending_question()
@@ -1522,6 +1552,7 @@ fn question(t: &Tokens, node: &Node, q: &Question, ctx: &RowCtx, line: bool, _cx
                     )
                     .child(div().ml_auto().children(details_link(t, node, ctx))),
             )
+            .children(returned_note(t, q.routed.as_ref()))
             .child(ctx.answer.clone());
         return row(
             t,
@@ -1530,9 +1561,16 @@ fn question(t: &Tokens, node: &Node, q: &Question, ctx: &RowCtx, line: bool, _cx
             div().pb(px(16.)).child(card),
         );
     }
-    let answer = q.answer.clone().unwrap_or_default();
+    // A managed slot's: what the user decided instead, where they did.
+    let changed = q.routed.as_ref().and_then(|r| r.decision.as_ref());
+    let answer = changed.or(q.answer.as_ref()).cloned().unwrap_or_default();
     let label = answer.split(" — ").next().unwrap_or(&answer).to_owned();
-    let when = q.answered_at.map(clock).unwrap_or_default();
+    let when = settled_by(Ask::Question(q)).unwrap_or_else(|| {
+        q.answered_at.map_or_else(
+            || "answered".to_owned(),
+            |at| format!("answered {}", clock(at)),
+        )
+    });
     row(
         t,
         glyph(t.card, icon("question", 15., t.text)),
@@ -1571,13 +1609,13 @@ fn question(t: &Tokens, node: &Node, q: &Question, ctx: &RowCtx, line: bool, _cx
                     .opacity(0.6)
                     .child(icon("check-bold", 14., t.done))
                     .child(div().semibold().min_w_0().child(inline_title(t, &label)))
-                    .child(div().flex_none().ty(ty::META).text_color(t.text2).child(
-                        if when.is_empty() {
-                            "answered".to_owned()
-                        } else {
-                            format!("answered {when}")
-                        },
-                    ))
+                    .child(
+                        div()
+                            .flex_none()
+                            .ty(ty::META)
+                            .text_color(t.text2)
+                            .child(when),
+                    )
             } else {
                 div().ty(ty::META).text_color(t.text3).child("Unanswered.")
             }),
@@ -1600,6 +1638,9 @@ fn review(t: &Tokens, node: &Node, r: &Review, ctx: &RowCtx, line: bool) -> Div 
         window.dispatch_action(Box::new(ShowReview(id.clone())), cx);
     };
     let summary = r.summary.as_deref().filter(|s| !s.trim().is_empty());
+    if let Some(row) = own_row(t, node, Ask::Review(r), ctx, line) {
+        return row;
+    }
     if pending {
         let round = round_no(&ctx.view, node);
         let card = div()
@@ -1632,6 +1673,7 @@ fn review(t: &Tokens, node: &Node, r: &Review, ctx: &RowCtx, line: bool) -> Div 
                     )
                     .child(div().ml_auto().children(details_link(t, node, ctx))),
             )
+            .children(returned_note(t, r.routed.as_ref()))
             .child(
                 div()
                     .flex()
@@ -1680,13 +1722,25 @@ fn review(t: &Tokens, node: &Node, r: &Review, ctx: &RowCtx, line: bool) -> Div 
             .items_center()
             .gap(px(8.))
             .child(icon("check-bold", 14., t.done))
-            .child(div().min_w_0().medium().child(choice_counts(&r.findings)))
             .child(
+                // Who decided goes under what was decided when both don't fit.
                 div()
-                    .flex_none()
-                    .ty(ty::META)
-                    .text_color(t.text2)
-                    .child(format!("decided {}", clock(at))),
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap_x(px(8.))
+                    .min_w_0()
+                    .child(div().min_w_0().medium().child(if owner_decided(r) {
+                        owner_counts(&r.findings)
+                    } else {
+                        choice_counts(&r.findings)
+                    }))
+                    .child(
+                        div().min_w_0().ty(ty::META).text_color(t.text2).child(
+                            settled_by(Ask::Review(r))
+                                .unwrap_or_else(|| format!("decided {}", clock(at))),
+                        ),
+                    ),
             ),
         None => div()
             .ty(ty::META)

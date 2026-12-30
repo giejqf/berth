@@ -7,7 +7,8 @@ use std::sync::Arc;
 use berth_core::activity::RoundActivity;
 use berth_core::transcript::TranscriptEntry;
 use berth_core::{
-    ManualStatus, ReviewCommentRow, SlotState, ViewedFile, WorkflowState, WorkflowView,
+    FleetRole, ManualStatus, MemberStatus, ReviewCommentRow, SlotState, ViewedFile, WorkflowState,
+    WorkflowView,
 };
 use berth_protocol::{DiffPreset, SlotRequest};
 use gpui::{Context, Entity, EntityId, EventEmitter};
@@ -123,6 +124,8 @@ pub struct RepoState {
     pub review_open: bool,
     /// Whether the rail shows the Archived group's slots; folded at first.
     pub show_archived: bool,
+    /// The list the rail shows. It follows the selected slot.
+    pub rail_tab: RailTab,
     /// Each slot's terminals, kept while the app runs (§11).
     pub terminals: HashMap<String, SlotTerminals>,
     /// Slots with a terminal on its way.
@@ -187,6 +190,126 @@ impl From<ManualStatus> for RailGroup {
     }
 }
 
+/// The rail's two lists, side by side in its header: the slots that work on
+/// their own, and the fleets, each stack owner with the slots it manages
+/// (ADR 0043).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RailTab {
+    Slots,
+    Fleets,
+}
+
+impl RailTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Slots => "Slots",
+            Self::Fleets => "Fleets",
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Slots => Self::Fleets,
+            Self::Fleets => Self::Slots,
+        }
+    }
+}
+
+/// The fleet a slot is in, by its stack owner's slot id.
+pub fn fleet_of(entry: &SlotEntry) -> Option<&str> {
+    match &entry.fleet.role {
+        FleetRole::None => None,
+        FleetRole::Owner => Some(&entry.slot.id),
+        FleetRole::Managed(owner) => Some(owner),
+    }
+}
+
+/// The rail's list a slot is in.
+pub fn rail_tab(entry: &SlotEntry) -> RailTab {
+    match fleet_of(entry) {
+        None => RailTab::Slots,
+        Some(_) => RailTab::Fleets,
+    }
+}
+
+/// Whether `entry` is in the rail's Archived section, among a window's
+/// `slots`. A fleet goes there whole with its stack owner, once none of its
+/// slots works or needs the user.
+pub fn put_away(slots: &[SlotEntry], entry: &SlotEntry) -> bool {
+    let whole = |owner: &SlotEntry| {
+        rail_group(owner) == RailGroup::Archived
+            && !slots.iter().any(|m| {
+                m.fleet.role.owner() == Some(owner.slot.id.as_str())
+                    && matches!(rail_group(m), RailGroup::NeedsYou | RailGroup::Working)
+            })
+    };
+    if entry.fleet.role.is_owner() {
+        return whole(entry);
+    }
+    rail_group(entry) == RailGroup::Archived
+        || entry
+            .fleet
+            .role
+            .owner()
+            .and_then(|id| slots.iter().find(|e| e.slot.id == id))
+            .is_some_and(whole)
+}
+
+/// The stack owner `entry`'s row stands under in the rail: in the same
+/// window, and either both archived or neither.
+fn above<'a>(slots: &'a [SlotEntry], entry: &SlotEntry) -> Option<&'a SlotEntry> {
+    let owner = entry.fleet.role.owner()?;
+    slots
+        .iter()
+        .find(|o| o.slot.id == owner)
+        .filter(|o| put_away(slots, o) == put_away(slots, entry))
+}
+
+/// The rows the rail shows of a window's `slots`, in its order, both its
+/// lists. Archived slots are left out unless `archived` are shown, and so
+/// are those of a folded fleet; never the `selected` one.
+fn rail_rows<'a>(
+    slots: &'a [SlotEntry],
+    selected: Option<&str>,
+    archived: bool,
+) -> Vec<&'a SlotEntry> {
+    let mut v = in_rail_order(slots);
+    v.retain(|e| {
+        let folded = above(slots, e).is_some_and(|o| o.folded);
+        selected == Some(e.slot.id.as_str()) || !folded && (archived || !put_away(slots, e))
+    });
+    v
+}
+
+/// A window's `slots` in the rail's order: those on their own, by what they
+/// need, then the fleets by their stack owners' numbers, each stack owner
+/// followed by its slots. By number within each, archived ones after the
+/// rest of their list.
+fn in_rail_order(slots: &[SlotEntry]) -> Vec<&SlotEntry> {
+    let mut v: Vec<&SlotEntry> = slots.iter().collect();
+    v.sort_by_cached_key(|e| {
+        let place = match (fleet_of(e), &e.fleet.owner) {
+            (None, _) => (rail_group(e) as u32, false),
+            (Some(_), Some(owner)) => (owner.number, true),
+            (Some(_), None) => (e.slot.number, false),
+        };
+        (
+            rail_tab(e),
+            put_away(slots, e),
+            place,
+            e.slot.number,
+            e.slot.created_at,
+        )
+    });
+    v
+}
+
+/// Whether the slot has something for the user: it is under Needs you, or
+/// its stack owner left them a decision and goes on working.
+pub fn needs_user(entry: &SlotEntry) -> bool {
+    rail_group(entry) == RailGroup::NeedsYou || decisions(entry) > 0
+}
+
 /// The slots `window_id` shows.
 fn in_window(slots: &[SlotEntry], window_id: &str) -> Vec<SlotEntry> {
     slots
@@ -224,6 +347,28 @@ pub fn status_locked(entry: &SlotEntry) -> Option<&'static str> {
     }
 }
 
+/// What `entry`'s slot has for the user to decide, raised by its stack owner
+/// (ADR 0043): in the owner's flow for its whole fleet, and in a slot's own
+/// once no stack owner stands for it.
+pub fn decisions(entry: &SlotEntry) -> usize {
+    match entry.fleet.owner {
+        Some(_) => 0,
+        None => entry.facts.raised,
+    }
+}
+
+/// Whether the agent's last reply went to the slot's stack owner, able to
+/// take it, rather than to the user.
+pub fn replied_to_owner(entry: &SlotEntry) -> bool {
+    entry.facts.reply_at.is_some()
+        && !entry.facts.reply_to_user
+        && entry
+            .fleet
+            .owner
+            .as_ref()
+            .is_some_and(|o| !matches!(o.status, MemberStatus::Done | MemberStatus::Failed))
+}
+
 /// The rail group the slot's state gives it, whatever was set by hand.
 pub fn state_group(entry: &SlotEntry) -> RailGroup {
     if entry.slot.state == SlotState::Failed {
@@ -235,10 +380,24 @@ pub fn state_group(entry: &SlotEntry) -> RailGroup {
     ) {
         return RailGroup::Working;
     }
+    let fleet = &entry.fleet;
     match entry.workflow.as_ref().map(|w| w.state) {
         Some(WorkflowState::Running | WorkflowState::Starting) => RailGroup::Working,
         // Another slot's message waits on the user (ADR 0021).
         Some(_) if entry.facts.held_message.is_some() => RailGroup::NeedsYou,
+        // The stack owner answers this one (ADR 0043).
+        Some(WorkflowState::AwaitingAnswer) if entry.facts.with_owner => RailGroup::Working,
+        // What a stack owner left to the user, whatever else it is up to.
+        Some(_) if decisions(entry) > 0 => RailGroup::NeedsYou,
+        // Between rounds while its slots work: their reports wake it.
+        Some(WorkflowState::Idle) if fleet.at_work() > 0 => RailGroup::Working,
+        // Its stack owner heard the reply and says what comes next.
+        Some(WorkflowState::Idle)
+            if replied_to_owner(entry)
+                && fleet.owner.as_ref().is_some_and(|o| o.status.at_work()) =>
+        {
+            RailGroup::Working
+        }
         // After a summary, unless the agent answered something since.
         Some(WorkflowState::Idle)
             if entry.facts.summary_at.is_some() && entry.facts.reply_at.is_none() =>
@@ -308,7 +467,9 @@ impl RepoState {
             history: None,
             review_open: false,
             show_archived: false,
+            rail_tab: RailTab::Slots,
         };
+        this.follow_selection();
         this.refresh_pulls();
         if let Some(wf) = this.selected_workflow_id() {
             this.backend.send(Command::LoadWorkflow { workflow_id: wf });
@@ -359,6 +520,7 @@ impl RepoState {
 
     pub fn select_slot(&mut self, slot_id: String, cx: &mut Context<'_, Self>) {
         self.selected_slot = Some(slot_id);
+        self.follow_selection();
         self.refresh_pulls();
         if let Some(wf) = self.selected_workflow_id() {
             self.backend.send(Command::LoadWorkflow { workflow_id: wf });
@@ -366,25 +528,104 @@ impl RepoState {
         cx.notify();
     }
 
-    /// Every slot in the rail's order, grouped by state, then by number;
+    /// Every slot in the rail's order, both its lists, one after the other;
     /// folded ones too (see [`Self::rail_shown`]).
     pub fn rail_order(&self) -> Vec<&SlotEntry> {
-        let mut v: Vec<&SlotEntry> = self.slots.iter().collect();
-        v.sort_by_key(|e| (rail_group(e), e.slot.number, e.slot.created_at));
-        v
+        in_rail_order(&self.slots)
     }
 
-    /// The rows the rail shows, in its order: while the Archived group is
-    /// folded, its slots are left out but the selected one.
+    /// The rows the rail shows, in its order, both its lists: without the
+    /// slots of a folded fleet, and of the Archived group while it is folded,
+    /// but for the selected one.
     pub fn rail_shown(&self) -> Vec<&SlotEntry> {
-        let mut v = self.rail_order();
-        if !self.show_archived {
-            v.retain(|e| {
-                rail_group(e) != RailGroup::Archived
-                    || self.selected_slot.as_deref() == Some(e.slot.id.as_str())
-            });
+        rail_rows(
+            &self.slots,
+            self.selected_slot.as_deref(),
+            self.show_archived,
+        )
+    }
+
+    /// The slots whose rows stand under this stack owner's (its slot id), and
+    /// fold away with its fleet.
+    pub fn under(&self, owner: &str) -> Vec<&SlotEntry> {
+        self.slots
+            .iter()
+            .filter(|e| above(&self.slots, e).is_some_and(|o| o.slot.id == owner))
+            .collect()
+    }
+
+    /// The fleet of the selected slot, by its stack owner, when it can fold:
+    /// the stack owner is here, with slots under it.
+    pub fn selected_fleet(&self) -> Option<&SlotEntry> {
+        let entry = self.selected()?;
+        let owner = above(&self.slots, entry).unwrap_or(entry);
+        (!self.under(&owner.slot.id).is_empty()).then_some(owner)
+    }
+
+    /// Fold the selected slot's fleet in the rail, or open it.
+    pub fn toggle_fleet(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(owner) = self.selected_fleet() {
+            let (ids, folded) = (vec![owner.slot.id.clone()], !owner.folded);
+            self.show_tab(RailTab::Fleets, cx);
+            self.fold_fleets(ids, folded, cx);
         }
-        v
+    }
+
+    /// Fold every fleet the rail lists, or open them all when none is open.
+    pub fn toggle_fleets(&mut self, cx: &mut Context<'_, Self>) {
+        let fleets: Vec<&SlotEntry> = self
+            .slots
+            .iter()
+            .filter(|e| !self.put_away(e) && !self.under(&e.slot.id).is_empty())
+            .collect();
+        let folded = fleets.iter().any(|e| !e.folded);
+        let ids: Vec<String> = fleets.iter().map(|e| e.slot.id.clone()).collect();
+        self.show_tab(RailTab::Fleets, cx);
+        self.fold_fleets(ids, folded, cx);
+    }
+
+    /// Fold these stack owners' fleets in the rail, or open them.
+    pub fn fold_fleets(&mut self, ids: Vec<String>, folded: bool, cx: &mut Context<'_, Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        // At once; the slots the backend sends then say the same.
+        for entry in self.slots.iter_mut().chain(&mut self.repo_slots) {
+            if ids.contains(&entry.slot.id) {
+                entry.folded = folded;
+            }
+        }
+        self.backend.send(Command::FoldFleets {
+            slot_ids: ids,
+            folded,
+        });
+        cx.notify();
+    }
+
+    /// Whether the slot is in the rail's Archived section ([`put_away`]).
+    pub fn put_away(&self, entry: &SlotEntry) -> bool {
+        put_away(&self.slots, entry)
+    }
+
+    /// Show one of the rail's lists; the selected slot stays selected.
+    pub fn show_tab(&mut self, tab: RailTab, cx: &mut Context<'_, Self>) {
+        self.rail_tab = tab;
+        cx.notify();
+    }
+
+    /// How many slots of a list have something for the user.
+    pub fn needing_in(&self, tab: RailTab) -> usize {
+        self.slots
+            .iter()
+            .filter(|e| rail_tab(e) == tab && needs_user(e) && !self.put_away(e))
+            .count()
+    }
+
+    /// Show the list the selected slot is in.
+    fn follow_selection(&mut self) {
+        if let Some(tab) = self.selected().map(rail_tab) {
+            self.rail_tab = tab;
+        }
     }
 
     /// Fold or unfold the rail's Archived group.
@@ -409,9 +650,28 @@ impl RepoState {
         Some(order[(current + delta).rem_euclid(len) as usize])
     }
 
-    /// Move the selection `delta` rows down the rail (wrapping).
+    /// Move the selection `delta` rows down the rail (wrapping), from one of
+    /// its lists into the other.
     pub fn select_relative(&mut self, delta: isize, cx: &mut Context<'_, Self>) {
         if let Some(id) = self.relative(delta).map(|e| e.slot.id.clone()) {
+            self.select_slot(id, cx);
+        }
+    }
+
+    /// ↑↓ in the rail: as [`Self::select_relative`], but a list that hasn't
+    /// the selected slot is entered at its near end.
+    pub fn select_in_rail(&mut self, delta: isize, cx: &mut Context<'_, Self>) {
+        let tab = self.rail_tab;
+        if self.selected().is_some_and(|e| rail_tab(e) == tab) {
+            return self.select_relative(delta, cx);
+        }
+        let mut rows = self.rail_shown().into_iter().filter(|e| rail_tab(e) == tab);
+        let row = if delta > 0 {
+            rows.next()
+        } else {
+            rows.next_back()
+        };
+        if let Some(id) = row.map(|e| e.slot.id.clone()) {
             self.select_slot(id, cx);
         }
     }
@@ -429,7 +689,7 @@ impl RepoState {
         let id = self
             .rail_order()
             .into_iter()
-            .find(|e| rail_group(e) == RailGroup::NeedsYou)
+            .find(|e| needs_user(e))
             .map(|e| e.slot.id.clone());
         if let Some(id) = id {
             self.select_slot(id, cx);
@@ -582,20 +842,27 @@ impl RepoState {
 
     pub fn set_slots(&mut self, slots: Vec<SlotEntry>, cx: &mut Context<'_, Self>) {
         let known: HashSet<String> = self.repo_slots.iter().map(|e| e.slot.id.clone()).collect();
+        let place = |s: &Self| s.selected().map(|e| (e.slot.id.clone(), rail_tab(e)));
+        let was = place(self);
         self.slots = in_window(&slots, &self.window_id);
         self.repo_slots = slots;
         // A newly created slot becomes the selection; one moved in from another
-        // window is not new (its move picks the selection itself).
+        // window is not new (its move picks the selection itself). Nor does one
+        // a stack owner started: the user stays where they are.
         if let Some(newest) = self
             .slots
             .iter()
-            .filter(|e| !known.contains(&e.slot.id))
+            .filter(|e| !known.contains(&e.slot.id) && e.fleet.role.owner().is_none())
             .max_by_key(|s| s.slot.created_at)
         {
             self.selected_slot = Some(newest.slot.id.clone());
         }
         if self.selected().is_none() {
             self.selected_slot = self.slots.last().map(|s| s.slot.id.clone());
+        }
+        // Another slot is selected, or this one joined a fleet or left it.
+        if place(self) != was {
+            self.follow_selection();
         }
         // A destroyed slot's terminals go with it (dropping one hangs up its shell).
         // Not one this list puts in another window: a move hands them over, and
@@ -941,5 +1208,162 @@ impl RepoState {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::slot_links::tests::{entry, fleet};
+
+    fn set(entry: &mut SlotEntry, state: WorkflowState) {
+        if let Some(w) = &mut entry.workflow {
+            w.state = state;
+        }
+    }
+
+    #[test]
+    fn a_question_with_the_stack_owner_doesnt_need_the_user() {
+        let mut all = fleet(vec![(entry(2, Some(1), &[]), MemberStatus::AskedOwner)]);
+        set(&mut all[1], WorkflowState::AwaitingAnswer);
+        all[1].facts.with_owner = true;
+        assert_eq!(state_group(&all[1]), RailGroup::Working);
+        // The stack owner waits for its slots; their reports wake it.
+        assert_eq!(state_group(&all[0]), RailGroup::Working);
+        // Returned to the user, it needs them.
+        all[1].facts.with_owner = false;
+        assert_eq!(state_group(&all[1]), RailGroup::NeedsYou);
+    }
+
+    #[test]
+    fn what_the_stack_owner_raises_shows_on_it_alone() {
+        let mut all = fleet(vec![(entry(2, Some(1), &[]), MemberStatus::Working)]);
+        set(&mut all[1], WorkflowState::Running);
+        all[0].facts.raised = 1;
+        all[1].facts.raised = 1;
+        // The slot went on with the suggestion.
+        assert_eq!((decisions(&all[0]), decisions(&all[1])), (1, 0));
+        assert_eq!(state_group(&all[0]), RailGroup::NeedsYou);
+        assert_eq!(state_group(&all[1]), RailGroup::Working);
+        // Nor does it take the stack owner from its work.
+        set(&mut all[0], WorkflowState::Running);
+        assert_eq!(state_group(&all[0]), RailGroup::Working);
+        // Out of its fleet, its slot has the decision.
+        all[1].fleet = berth_core::FleetView::default();
+        assert_eq!(decisions(&all[1]), 1);
+    }
+
+    #[test]
+    fn a_reply_to_the_stack_owner_is_its_to_take_up() {
+        let mut all = fleet(vec![(entry(2, Some(1), &[]), MemberStatus::Idle)]);
+        let slot = &mut all[1];
+        slot.facts.reply_at = Some(1);
+        let owner = |slot: &mut SlotEntry, status| {
+            if let Some(o) = &mut slot.fleet.owner {
+                o.status = status;
+            }
+        };
+        owner(slot, MemberStatus::Working);
+        assert!(replied_to_owner(slot));
+        assert_eq!(state_group(slot), RailGroup::Working);
+        // One to the user is theirs, whatever the stack owner does.
+        slot.facts.reply_to_user = true;
+        assert!(!replied_to_owner(slot));
+        assert_eq!(state_group(slot), RailGroup::NeedsYou);
+        // A stack owner that is done heard nothing.
+        slot.facts.reply_to_user = false;
+        owner(slot, MemberStatus::Done);
+        assert!(!replied_to_owner(slot));
+    }
+
+    fn numbers(slots: &[SlotEntry]) -> Vec<u32> {
+        in_rail_order(slots).iter().map(|e| e.slot.number).collect()
+    }
+
+    fn archive(entry: &mut SlotEntry) {
+        entry.facts.status = Some(ManualStatus::Archived);
+    }
+
+    #[test]
+    fn fleets_stand_together_after_the_slots_on_their_own() {
+        // Slot 1 manages 3 (done) and 5; 2 and 4 are on their own.
+        let mut all = fleet(vec![
+            (entry(5, Some(1), &[]), MemberStatus::Idle),
+            (entry(3, Some(1), &[]), MemberStatus::Done),
+        ]);
+        set(&mut all[2], WorkflowState::Closed);
+        all.extend([entry(2, None, &[]), entry(4, None, &[])]);
+        set(&mut all[3], WorkflowState::Closed);
+        assert_eq!(numbers(&all), [4, 2, 1, 3, 5]);
+        assert_eq!(rail_tab(&all[0]), RailTab::Fleets);
+        assert_eq!(rail_tab(&all[1]), RailTab::Fleets);
+        assert_eq!(rail_tab(&all[3]), RailTab::Slots);
+        // Out of its fleet, a slot stands on its own again.
+        all[1].fleet = berth_core::FleetView::default();
+        assert_eq!(numbers(&all), [4, 5, 2, 1, 3]);
+    }
+
+    #[test]
+    fn a_fleet_is_archived_whole_with_its_stack_owner() {
+        let mut all = fleet(vec![
+            (entry(2, Some(1), &[]), MemberStatus::Done),
+            (entry(3, Some(1), &[]), MemberStatus::Working),
+        ]);
+        set(&mut all[1], WorkflowState::Closed);
+        set(&mut all[2], WorkflowState::Running);
+        let away = |all: &[SlotEntry]| -> Vec<u32> {
+            all.iter()
+                .filter(|e| put_away(all, e))
+                .map(|e| e.slot.number)
+                .collect()
+        };
+        // One of its slots alone.
+        archive(&mut all[1]);
+        assert_eq!(away(&all), [2]);
+        assert_eq!(numbers(&all), [1, 3, 2]);
+        // The stack owner stays while a slot of its works,
+        archive(&mut all[0]);
+        assert_eq!(away(&all), [2]);
+        // and takes them all with it once they are done.
+        set(&mut all[2], WorkflowState::Closed);
+        assert_eq!(away(&all), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_folded_fleet_is_its_stack_owners_row_alone() {
+        let mut all = fleet(vec![
+            (entry(2, Some(1), &[]), MemberStatus::Done),
+            (entry(3, Some(1), &[]), MemberStatus::Working),
+        ]);
+        all.push(entry(4, None, &[]));
+        let rows = |all: &[SlotEntry], selected: Option<&str>, archived: bool| -> Vec<u32> {
+            rail_rows(all, selected, archived)
+                .iter()
+                .map(|e| e.slot.number)
+                .collect()
+        };
+        assert_eq!(rows(&all, None, false), [4, 1, 2, 3]);
+        all[0].folded = true;
+        assert_eq!(rows(&all, None, false), [4, 1]);
+        // The selected slot stays in sight.
+        assert_eq!(rows(&all, Some("s3"), false), [4, 1, 3]);
+        // One archived by itself is in the Archived group, not under its
+        // stack owner: opening that group shows it.
+        set(&mut all[1], WorkflowState::Closed);
+        archive(&mut all[1]);
+        assert_eq!(rows(&all, None, false), [4, 1]);
+        assert_eq!(rows(&all, None, true), [4, 1, 2]);
+        // Without its stack owner here, nothing could open the fleet: its
+        // slots show.
+        all.remove(0);
+        assert_eq!(rows(&all, None, false), [4, 3]);
+    }
+
+    #[test]
+    fn a_stack_owner_whose_slots_are_done_waits_for_the_user() {
+        let mut all = fleet(vec![(entry(2, Some(1), &[]), MemberStatus::Done)]);
+        assert_eq!(state_group(&all[0]), RailGroup::NeedsYou);
+        all[0].facts.summary_at = Some(1);
+        assert_eq!(state_group(&all[0]), RailGroup::Review);
     }
 }

@@ -425,6 +425,9 @@ pub struct WorkflowFacts {
     /// summarized after it: the workflow waits on the user's next message,
     /// not on a review.
     pub reply_at: Option<i64>,
+    /// That reply answered the user, who wrote to the agent in its round; a
+    /// managed slot's others go to its stack owner (ADR 0043).
+    pub reply_to_user: bool,
     pub outcome: Option<berth_protocol::Outcome>,
     /// The latest message from another slot that waits for the user: when it
     /// came, and from which slot: its name then, and its id (ADR 0021).
@@ -442,6 +445,13 @@ pub struct WorkflowFacts {
     pub peers: Vec<MessagePeer>,
     /// The agent its conversation runs on (ADR 0033).
     pub agent: berth_protocol::Agent,
+    /// What it waits on an answer to is with its stack owner, not the user
+    /// (ADR 0043).
+    pub with_owner: bool,
+    /// Decisions the user can still make: questions and reviews that went on
+    /// with a stack owner's suggestion. A stack owner's workflow counts those
+    /// of the slots it manages.
+    pub raised: usize,
 }
 
 /// Another slot's workflow a workflow exchanged messages with.
@@ -560,21 +570,44 @@ impl WorkflowView {
             .find(|n| matches!(n.payload, NodePayload::Question(_) | NodePayload::Review(_)))
     }
 
-    /// The question the workflow waits on.
+    /// The question the workflow waits on the user to answer; not one that
+    /// is with its stack owner ([`Self::with_owner`]).
     #[must_use]
     pub fn pending_question(&self) -> Option<(&Node, &berth_protocol::Question)> {
         self.waiting_on().and_then(|n| match &n.payload {
-            NodePayload::Question(q) if q.answer.is_none() => Some((n, q)),
+            NodePayload::Question(q) if q.answer.is_none() && !is_with_owner(&q.routed) => {
+                Some((n, q))
+            }
             _ => None,
         })
     }
 
-    /// The review the workflow waits on.
+    /// The review the workflow waits on the user to decide; not one that is
+    /// with its stack owner.
     #[must_use]
     pub fn pending_review(&self) -> Option<(&Node, &berth_protocol::Review)> {
         self.waiting_on().and_then(|n| match &n.payload {
-            NodePayload::Review(r) if r.answered_at.is_none() => Some((n, r)),
+            NodePayload::Review(r) if r.answered_at.is_none() && !is_with_owner(&r.routed) => {
+                Some((n, r))
+            }
             _ => None,
+        })
+    }
+
+    /// The question or review the workflow waits on its stack owner for
+    /// (ADR 0043).
+    #[must_use]
+    pub fn with_owner(&self) -> Option<(&Node, &berth_protocol::Routed)> {
+        self.waiting_on().and_then(|n| {
+            let routed = match &n.payload {
+                NodePayload::Question(q) if q.answer.is_none() => &q.routed,
+                NodePayload::Review(r) if r.answered_at.is_none() => &r.routed,
+                _ => return None,
+            };
+            routed
+                .as_ref()
+                .filter(|_| is_with_owner(routed))
+                .map(|r| (n, r))
         })
     }
 
@@ -585,4 +618,10 @@ impl WorkflowView {
             .rev()
             .find(|s| s.section_no == section_no && s.kind == kind)
     }
+}
+
+fn is_with_owner(routed: &Option<berth_protocol::Routed>) -> bool {
+    routed
+        .as_ref()
+        .is_some_and(|r| r.status == berth_protocol::RoutedStatus::WithOwner)
 }

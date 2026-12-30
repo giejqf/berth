@@ -4,21 +4,25 @@
 //! The engine is synchronous and executor-agnostic. It never touches git, the
 //! slot, or the sidecar itself; it asks for that through [`Effect`]s.
 
+mod fleet;
+
 use std::collections::{HashMap, HashSet};
 
 use berth_protocol::{
-    Agent, BranchStatus, CollectResults, Decision, Finding, FindingAction, Handover,
-    MessageDirection, MessageStatus, NodePayload, Origin, Outcome, Prompt, Question, Reopened,
-    Review, ReviewComment, Rewind, SidecarToApp, SlotMessage, SlotMessageRequest, SlotRequest,
-    SubagentSpawn, Summary, TerminalKind,
+    Agent, AnsweredBy, BranchStatus, CollectResults, Decision, Finding, FindingAction, FleetReport,
+    FleetReportKind, Handover, MessageDirection, MessageStatus, NodePayload, Origin, Outcome,
+    Prompt, Question, Reopened, Review, ReviewComment, Rewind, RoutedStatus, SidecarToApp,
+    SlotAnswer, SlotMessage, SlotMessageRequest, SlotRequest, SubagentSpawn, Summary, TerminalKind,
 };
+
+pub use fleet::{AskAnswer, Decided, SlotAnswerPlan, Turn};
 
 use crate::activity::RoundActivity;
 use crate::error::{CoreError, Result};
 use crate::ids::{new_id, now_ms};
 use crate::messages::{Delivery, message_turn};
 use crate::model::{Branch, BranchState, Node, Slot, SnapshotKind, Workflow, WorkflowState};
-use crate::prompt::{answer_as_turn, review_as_turn, review_decisions, serialize_prompt};
+use crate::prompt::serialize_prompt;
 use crate::store::{NewRawEvent, Store};
 
 /// Work the app performs on the engine's behalf.
@@ -63,10 +67,34 @@ pub enum Effect {
         workflow_id: String,
         request: SlotMessageRequest,
     },
-    /// Ask the user to approve `request_slot`.
+    /// Ask the user to approve `request_slot`; a stack owner's slot is created
+    /// without asking (ADR 0043).
     ConfirmSlotRequest {
         workflow_id: String,
         request: SlotRequest,
+    },
+    /// A managed slot's question or review goes to its stack owner's agent:
+    /// call [`Engine::ask_owner`], or [`Engine::return_ask`] when it can't.
+    AskOwner {
+        workflow_id: String,
+        ask_id: String,
+    },
+    /// The stack owner's `answer_slot`: check it, deliver it, then answer the
+    /// call with `slot_message.sent`.
+    AnswerSlot {
+        workflow_id: String,
+        request: SlotAnswer,
+    },
+    /// A managed slot finished something: tell its stack owner's agent
+    /// ([`Engine::report_to_owner`]).
+    ReportToOwner {
+        workflow_id: String,
+        report: FleetReport,
+    },
+    /// A stack owner's round ended while slots wait for its answer: once it
+    /// stays idle, call [`Engine::remind_owner`].
+    OwnerLeftWaiting {
+        workflow_id: String,
     },
     Error {
         workflow_id: String,
@@ -97,9 +125,17 @@ pub enum Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnswerDelivery {
     /// The `ask_user` call is still blocked in this sidecar: send `question.answer`.
-    Answer { question_id: String, text: String },
+    Answer {
+        question_id: String,
+        text: String,
+        by: AnsweredBy,
+    },
     /// The `present_review` call is still blocked: send `review.answer`.
-    Review { review_id: String, text: String },
+    Review {
+        review_id: String,
+        text: String,
+        by: AnsweredBy,
+    },
     /// The sidecar restarted since the question was asked: send a new turn.
     Turn(String),
 }
@@ -128,6 +164,8 @@ pub struct Sender<'a> {
     pub workflow: &'a Workflow,
     pub name: &'a str,
     pub branch: &'a str,
+    /// The recipient's stack owner (ADR 0043).
+    pub stack_owner: bool,
 }
 
 /// The receiving side: its workflow, and its slot's name as the sender's
@@ -215,6 +253,12 @@ impl Engine {
             )?;
         }
         self.cancel_open_branches(store, workflow_id, &mut fx)?;
+        Self::withdraw_asks(store, workflow_id, &mut fx)?;
+        fx.extend(Self::return_asks(
+            store,
+            workflow_id,
+            "The stack owner's workflow was closed.",
+        )?);
         self.set_state(store, workflow_id, WorkflowState::Closed, &mut fx)?;
         self.live.remove(workflow_id);
         fx.push(Effect::FlowChanged {
@@ -568,6 +612,7 @@ impl Engine {
         )?;
         store.set_section_no(workflow_id, round.section_no)?;
         store.set_workflow_error(workflow_id, None)?;
+        store.forget_fleet_told(workflow_id)?;
         if let Some(at) = &at {
             store.set_workflow_resume_at(workflow_id, Some(at))?;
         } else {
@@ -605,6 +650,7 @@ impl Engine {
             self.set_state(store, workflow_id, WorkflowState::Idle, &mut fx)?;
         }
         self.live.remove(workflow_id);
+        Self::settle_rewound(store, workflow_id, &mut fx)?;
         fx.push(Effect::FlowChanged {
             workflow_id: workflow_id.to_owned(),
         });
@@ -688,9 +734,15 @@ impl Engine {
                 "review {review_id} already answered"
             )));
         }
+        Self::choose(&mut r, choices)?;
+        Ok((node, r))
+    }
+
+    /// Apply a decision to each of a review's findings.
+    fn choose(r: &mut Review, choices: &[(FindingAction, Option<String>)]) -> Result<()> {
         if choices.len() != r.findings.len() {
             return Err(CoreError::InvalidTransition(format!(
-                "review {review_id} has {} findings, got {} decisions",
+                "there are {} findings, got {} decisions",
                 r.findings.len(),
                 choices.len()
             )));
@@ -708,7 +760,37 @@ impl Engine {
                 .filter(|_| *choice == FindingAction::Decide)
                 .map(str::to_owned);
         }
-        Ok((node, r))
+        Ok(())
+    }
+
+    /// What the first prompt after a rewind, a reopen or a handover tells the
+    /// agent first: every one of them since the last prompt (one that ran a
+    /// command doesn't count), in order.
+    fn pending_notes(store: &Store, workflow_id: &str) -> Result<Vec<String>> {
+        let nodes = store.nodes(workflow_id)?;
+        // (A round that ended on a reply counts: the agent read its prompt.)
+        let commands: HashSet<String> = store
+            .rounds(workflow_id)?
+            .into_iter()
+            .filter(|r| r.terminal_kind == Some(TerminalKind::Command))
+            .map(|r| r.id)
+            .collect();
+        let since = nodes
+            .iter()
+            .rposition(|n| {
+                matches!(n.payload, NodePayload::Prompt(_))
+                    && !n.round_id.as_ref().is_some_and(|r| commands.contains(r))
+            })
+            .map_or(0, |i| i + 1);
+        Ok((since..nodes.len())
+            .filter_map(|i| match &nodes[i].payload {
+                NodePayload::Rewind(_) => Some(crate::prompt::REWIND_NOTE.to_owned()),
+                NodePayload::Reopened(r) => Some(crate::prompt::reopen_note(r)),
+                // The new agent hears the flow so far (ADR 0039).
+                NodePayload::Handover(h) => Some(crate::prompt::handover_note(h, &nodes[..i])),
+                _ => None,
+            })
+            .collect())
     }
 
     pub fn submit_prompt(
@@ -749,37 +831,17 @@ impl Engine {
             text: text.to_owned(),
             review_comments,
             attachments,
+            decision: false,
         };
         let mut turn_text = serialize_prompt(&prompt);
-        // The first prompt after a rewind or a reopen tells the agent where
-        // its files stand: every rewind and reopen since the last prompt
-        // (one that ran a command doesn't count), in order.
-        let nodes = store.nodes(workflow_id)?;
-        // (A round that ended on a reply counts: the agent read its prompt.)
-        let commands: std::collections::HashSet<String> = store
-            .rounds(workflow_id)?
-            .into_iter()
-            .filter(|r| r.terminal_kind == Some(berth_protocol::TerminalKind::Command))
-            .map(|r| r.id)
-            .collect();
-        let since = nodes
-            .iter()
-            .rposition(|n| {
-                matches!(n.payload, NodePayload::Prompt(_))
-                    && !n.round_id.as_ref().is_some_and(|r| commands.contains(r))
-            })
-            .map_or(0, |i| i + 1);
-        let notes: Vec<String> = (since..nodes.len())
-            .filter_map(|i| match &nodes[i].payload {
-                NodePayload::Rewind(_) => Some(crate::prompt::REWIND_NOTE.to_owned()),
-                NodePayload::Reopened(r) => Some(crate::prompt::reopen_note(r)),
-                // The new agent hears the flow so far (ADR 0039).
-                NodePayload::Handover(h) => Some(crate::prompt::handover_note(h, &nodes[..i])),
-                _ => None,
-            })
-            .collect();
-        if !notes.is_empty() && !command {
-            turn_text = format!("{}\n\n{turn_text}", notes.join("\n\n"));
+        if !command {
+            // Where its files stand after a rewind or a reopen, and what the
+            // user decided that couldn't reach it before (ADR 0043).
+            let mut notes = Self::pending_notes(store, workflow_id)?;
+            notes.extend(Self::take_untold(store, workflow_id, &mut Vec::new())?);
+            if !notes.is_empty() {
+                turn_text = format!("{}\n\n{turn_text}", notes.join("\n\n"));
+            }
         }
         let turn_uuid = uuid::Uuid::new_v4().to_string();
         // The round's own turn is the one that opened it (rewinds go to it).
@@ -865,7 +927,8 @@ impl Engine {
             peer_name: from.name.to_owned(),
             ..sent.clone()
         };
-        let turn = message_turn(from.name, from.branch, text);
+        let turn = message_turn(from.name, from.branch, text, from.stack_owner);
+        let received = NodePayload::Message(received);
         let turn = self.receive(store, &to.workflow.id, Some(received), hop, delivery, turn)?;
         Ok(Posted {
             message_id: sent.message_id,
@@ -873,22 +936,22 @@ impl Engine {
         })
     }
 
-    /// Put a received message (`node`, unless it is already in the flow) in
+    /// Put something received (`node`, unless it is already in the flow) in
     /// workflow `workflow_id` and return the turn to send, if it reaches the
     /// agent now.
     fn receive(
         &mut self,
         store: &Store,
         workflow_id: &str,
-        node: Option<SlotMessage>,
+        node: Option<NodePayload>,
         hop: u32,
         delivery: &Delivery,
         turn: String,
     ) -> Result<Option<(String, String)>> {
         let open = match delivery {
             Delivery::Hold(_) => {
-                if let Some(m) = node {
-                    store.insert_node(workflow_id, None, None, NodePayload::Message(m), None)?;
+                if let Some(payload) = node {
+                    store.insert_node(workflow_id, None, None, payload, None)?;
                 }
                 return Ok(None);
             }
@@ -906,14 +969,8 @@ impl Engine {
             }
         };
         store.raise_round_hop(&round.id, hop)?;
-        if let Some(m) = node {
-            store.insert_node(
-                workflow_id,
-                Some(&round.id),
-                None,
-                NodePayload::Message(m),
-                None,
-            )?;
+        if let Some(payload) = node {
+            store.insert_node(workflow_id, Some(&round.id), None, payload, None)?;
         }
         // A woken agent works; one that waits on an answer still does.
         if store.workflow(workflow_id)?.state == WorkflowState::Idle {
@@ -966,7 +1023,11 @@ impl Engine {
             .slot(&m.peer_slot_id)
             .map(|s| s.branch)
             .unwrap_or_default();
-        let turn = message_turn(&m.peer_name, &branch, &m.text);
+        let owner = store.workflow(workflow_id).and_then(|w| {
+            let role = store.fleet_role(&w.slot_id)?;
+            Ok(role.owner() == Some(m.peer_slot_id.as_str()))
+        })?;
+        let turn = message_turn(&m.peer_name, &branch, &m.text, owner);
         let turn = self
             .receive(store, workflow_id, None, 0, delivery, turn)?
             .ok_or_else(|| CoreError::InvalidTransition("the message is still held".to_owned()))?;
@@ -1014,27 +1075,16 @@ impl Engine {
         workflow_id: &str,
         question_id: &str,
         text: &str,
-    ) -> Result<AnswerDelivery> {
-        let (node, mut q) = Self::open_question(store, workflow_id, question_id)?;
-        q.answer = Some(text.to_owned());
-        q.answered_at = Some(now_ms());
-        store.update_node_payload(&node.id, &NodePayload::Question(q.clone()))?;
-        let live = self.live(workflow_id);
-        let delivery = if live.blocked.remove(question_id) {
-            AnswerDelivery::Answer {
-                question_id: question_id.to_owned(),
-                text: text.to_owned(),
-            }
-        } else {
-            // The blocked tool call died with its sidecar; the answer starts a new round.
-            if store.open_round(workflow_id)?.is_none() {
-                let wf = store.workflow(workflow_id)?;
-                store.insert_round(workflow_id, wf.section_no, now_ms())?;
-            }
-            AnswerDelivery::Turn(answer_as_turn(&q.question, text))
-        };
-        store.set_workflow_state(workflow_id, WorkflowState::Running)?;
-        Ok(delivery)
+    ) -> Result<(AnswerDelivery, Vec<Effect>)> {
+        let answer = AskAnswer::Text(text.to_owned());
+        self.settle_answer(
+            store,
+            workflow_id,
+            question_id,
+            &answer,
+            AnsweredBy::User,
+            None,
+        )
     }
 
     /// Record the user's decision on each finding of a review (`(choice,
@@ -1046,24 +1096,16 @@ impl Engine {
         workflow_id: &str,
         review_id: &str,
         choices: &[(FindingAction, Option<String>)],
-    ) -> Result<AnswerDelivery> {
-        let (node, mut r) = Self::decided_review(store, workflow_id, review_id, choices)?;
-        r.answered_at = Some(now_ms());
-        store.update_node_payload(&node.id, &NodePayload::Review(r.clone()))?;
-        let delivery = if self.live(workflow_id).blocked.remove(review_id) {
-            AnswerDelivery::Review {
-                review_id: review_id.to_owned(),
-                text: review_decisions(&r),
-            }
-        } else {
-            if store.open_round(workflow_id)?.is_none() {
-                let wf = store.workflow(workflow_id)?;
-                store.insert_round(workflow_id, wf.section_no, now_ms())?;
-            }
-            AnswerDelivery::Turn(review_as_turn(&r))
-        };
-        store.set_workflow_state(workflow_id, WorkflowState::Running)?;
-        Ok(delivery)
+    ) -> Result<(AnswerDelivery, Vec<Effect>)> {
+        let answer = AskAnswer::Findings(choices.to_vec());
+        self.settle_answer(
+            store,
+            workflow_id,
+            review_id,
+            &answer,
+            AnsweredBy::User,
+            None,
+        )
     }
 
     /// Record the result of an [`Effect::FetchArtifact`]: the app-local copy (and
@@ -1166,6 +1208,10 @@ impl Engine {
                 fx.push(Effect::FlowChanged { workflow_id: wf_id });
             }
             SidecarToApp::NodeQuestion(q) => {
+                let routed = Self::route_ask(store, workflow_id)?;
+                let asks_owner = routed
+                    .as_ref()
+                    .is_some_and(|r| r.status == RoutedStatus::WithOwner);
                 let payload = NodePayload::Question(Question {
                     question_id: q.question_id.clone(),
                     question: q.question.clone(),
@@ -1173,13 +1219,24 @@ impl Engine {
                     allow_free_text: q.allow_free_text,
                     answer: None,
                     answered_at: None,
+                    routed,
                 });
                 self.insert_lane_node(store, workflow_id, None, payload)?;
                 self.live(workflow_id).blocked.insert(q.question_id.clone());
                 self.set_state(store, workflow_id, WorkflowState::AwaitingAnswer, &mut fx)?;
+                if asks_owner {
+                    fx.push(Effect::AskOwner {
+                        workflow_id: wf_id.clone(),
+                        ask_id: q.question_id.clone(),
+                    });
+                }
                 fx.push(Effect::FlowChanged { workflow_id: wf_id });
             }
             SidecarToApp::NodeReview(r) => {
+                let routed = Self::route_ask(store, workflow_id)?;
+                let asks_owner = routed
+                    .as_ref()
+                    .is_some_and(|r| r.status == RoutedStatus::WithOwner);
                 let findings = r
                     .findings
                     .iter()
@@ -1199,12 +1256,20 @@ impl Engine {
                     summary: r.summary.clone(),
                     findings,
                     answered_at: None,
+                    routed,
                 });
                 self.insert_lane_node(store, workflow_id, None, payload)?;
                 self.live(workflow_id).blocked.insert(r.review_id.clone());
                 self.set_state(store, workflow_id, WorkflowState::AwaitingAnswer, &mut fx)?;
-                fx.push(Effect::ShowFindings {
-                    workflow_id: wf_id.clone(),
+                fx.push(if asks_owner {
+                    Effect::AskOwner {
+                        workflow_id: wf_id.clone(),
+                        ask_id: r.review_id.clone(),
+                    }
+                } else {
+                    Effect::ShowFindings {
+                        workflow_id: wf_id.clone(),
+                    }
                 });
                 fx.push(Effect::FlowChanged { workflow_id: wf_id });
             }
@@ -1216,6 +1281,8 @@ impl Engine {
                     NodePayload::Summary(s.summary.clone()),
                 )?;
                 self.end_section(store, workflow_id, &mut fx)?;
+                let text = crate::fleet::summary_text(&s.summary);
+                Self::push_report(store, workflow_id, FleetReportKind::Summary, text, &mut fx)?;
             }
             // An answer: in the flow, and no section ends (ADR 0019).
             SidecarToApp::NodeReply(r) => {
@@ -1225,6 +1292,11 @@ impl Engine {
                     None,
                     NodePayload::Reply(r.reply.clone()),
                 )?;
+                // An answer to the user's own message is theirs alone.
+                if !Self::user_in_round(store, workflow_id)? {
+                    let text = r.reply.message.clone();
+                    Self::push_report(store, workflow_id, FleetReportKind::Reply, text, &mut fx)?;
+                }
                 fx.push(Effect::FlowChanged { workflow_id: wf_id });
             }
             SidecarToApp::NodeArtifact(a) => {
@@ -1275,6 +1347,13 @@ impl Engine {
                     workflow_id: wf_id.clone(),
                     outcome: o.outcome.clone(),
                 });
+                fx.extend(Self::return_asks(
+                    store,
+                    workflow_id,
+                    "The stack owner closed its workflow.",
+                )?);
+                let text = crate::fleet::outcome_text(&o.outcome);
+                Self::push_report(store, workflow_id, FleetReportKind::Outcome, text, &mut fx)?;
                 fx.push(Effect::FlowChanged { workflow_id: wf_id });
             }
             SidecarToApp::BranchSpawned(b) => {
@@ -1344,6 +1423,12 @@ impl Engine {
                     request: r.clone(),
                 });
             }
+            SidecarToApp::SlotAnswer(r) => {
+                fx.push(Effect::AnswerSlot {
+                    workflow_id: wf_id,
+                    request: r.clone(),
+                });
+            }
             SidecarToApp::SlotRequest(r) => {
                 fx.push(Effect::ConfirmSlotRequest {
                     workflow_id: wf_id,
@@ -1387,6 +1472,8 @@ impl Engine {
                         follow_ups: vec![],
                         notes: Some("The agent ended the round without a summary.".to_owned()),
                     };
+                    let text = crate::fleet::summary_text(&stub);
+                    Self::push_report(store, workflow_id, FleetReportKind::Summary, text, &mut fx)?;
                     store.insert_node(
                         workflow_id,
                         Some(&round.id),
@@ -1398,9 +1485,38 @@ impl Engine {
                 }
                 // Questions and reviews still pending when the round ended are moot.
                 self.live(workflow_id).blocked.clear();
+                Self::withdraw_asks(store, workflow_id, &mut fx)?;
                 let wf = store.workflow(workflow_id)?;
                 if wf.state.is_open() {
                     self.set_state(store, workflow_id, WorkflowState::Idle, &mut fx)?;
+                }
+                // What a stack owner leaves waiting (ADR 0043).
+                match r.terminal_kind {
+                    TerminalKind::Interrupted => fx.extend(Self::return_asks(
+                        store,
+                        workflow_id,
+                        "You interrupted the stack owner.",
+                    )?),
+                    TerminalKind::Error => {
+                        fx.extend(Self::return_asks(
+                            store,
+                            workflow_id,
+                            "The stack owner's round failed.",
+                        )?);
+                        let text = wf
+                            .last_error
+                            .clone()
+                            .or_else(|| r.last_text.clone())
+                            .unwrap_or_else(|| "its round failed.".to_owned());
+                        let kind = FleetReportKind::Failed;
+                        Self::push_report(store, workflow_id, kind, text, &mut fx)?;
+                    }
+                    _ if Self::left_waiting(store, workflow_id)? => {
+                        fx.push(Effect::OwnerLeftWaiting {
+                            workflow_id: wf_id.clone(),
+                        });
+                    }
+                    _ => {}
                 }
                 fx.push(Effect::FlowChanged { workflow_id: wf_id });
             }
@@ -1496,6 +1612,11 @@ impl Engine {
         // Its subagents ran in its process: they are gone with it.
         self.cancel_open_branches(store, workflow_id, &mut fx)?;
         self.live.remove(workflow_id);
+        fx.extend(Self::return_asks(
+            store,
+            workflow_id,
+            "The stack owner's agent stopped before it answered.",
+        )?);
         if let Some(round) = store.open_round(workflow_id)? {
             let now = now_ms();
             store.end_round(
@@ -1509,6 +1630,13 @@ impl Engine {
             fx.push(Effect::FlowChanged {
                 workflow_id: workflow_id.to_owned(),
             });
+            // One that waits on an answer goes on with it in a new session.
+            if let Some(e) = error
+                && store.workflow(workflow_id)?.state != WorkflowState::AwaitingAnswer
+            {
+                let kind = FleetReportKind::Failed;
+                Self::push_report(store, workflow_id, kind, e.to_owned(), &mut fx)?;
+            }
         }
         if let Some(e) = error {
             store.set_workflow_error(workflow_id, Some(e))?;

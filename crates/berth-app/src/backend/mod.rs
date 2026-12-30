@@ -7,6 +7,7 @@ mod awake;
 mod codex;
 mod env;
 mod files;
+mod fleet;
 mod history;
 mod launch;
 mod messages;
@@ -29,7 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use anyhow::{Context as _, Result, anyhow};
 use berth_connectors::{Connector, KeychainStore, MemoryStore, SecretStore};
 use berth_core::files::Opener;
-use berth_core::{Engine, Repo, Slot, Store, paths};
+use berth_core::{Engine, FleetView, Repo, Slot, Store, paths};
 use berth_slot::SlotType;
 use futures::channel::mpsc::UnboundedSender;
 use tokio::sync::mpsc;
@@ -244,6 +245,8 @@ impl Shared {
             | Command::ResolveSlotRequest { workflow_id, .. }
             | Command::ReleaseMessage { workflow_id, .. }
             | Command::DismissMessage { workflow_id, .. }
+            | Command::TakeOverAsk { workflow_id, .. }
+            | Command::DecideRaised { workflow_id, .. }
             | Command::LoadWorkflow { workflow_id }
             | Command::DeleteReviewComment { workflow_id, .. }
             | Command::SetViewed { workflow_id, .. }
@@ -256,10 +259,15 @@ impl Shared {
             Command::LoadDiff(r) => r.workflow_id.clone(),
             Command::AddReviewComment(c) => c.workflow_id.clone(),
             Command::DestroySlot { slot_id }
+            | Command::ChangeFleet { slot_id, .. }
             | Command::RenameSlot { slot_id, .. }
             | Command::MoveSlotToWindow { slot_id, .. }
             | Command::SetSlotAgent { slot_id, .. } => {
                 return self.core().store.slot(slot_id).ok().map(|s| s.repo_id);
+            }
+            Command::FoldFleets { slot_ids, .. } => {
+                let slot = self.core().store.slot(slot_ids.first()?);
+                return slot.ok().map(|s| s.repo_id);
             }
             Command::OpenLastRepo
             | Command::OpenFile { .. }
@@ -452,6 +460,20 @@ impl Shared {
                 workflow_id,
                 message_id,
             } => self.dismiss_message(&workflow_id, &message_id),
+            Command::ChangeFleet { slot_id, change } => self.change_fleet(&slot_id, &change),
+            Command::FoldFleets { slot_ids, folded } => self.fold_fleets(&slot_ids, folded),
+            Command::TakeOverAsk {
+                workflow_id,
+                ask_id,
+            } => self.take_over_ask(&workflow_id, &ask_id),
+            Command::DecideRaised {
+                workflow_id,
+                ask_id,
+                decision,
+            } => {
+                self.decide_raised(&workflow_id, &ask_id, decision.as_ref())
+                    .await
+            }
             Command::DestroySlot { slot_id } => self.destroy_slot(&slot_id).await,
             Command::SetSlotAgent {
                 slot_id,
@@ -577,6 +599,7 @@ impl Shared {
                     origin: berth_core::prompt::follow_up_origin(&follow_up),
                     from_workflow: Some(workflow_id.clone()),
                     agent: None,
+                    role: None,
                 };
                 let (wf, _) = self.prepare_workflow(&req).await?;
                 self.provision(&wf).await
@@ -712,7 +735,8 @@ impl Shared {
 
     fn slot_entries(&self, repo_id: &str) -> Result<Vec<SlotEntry>> {
         let core = self.core();
-        core.store
+        let mut entries = core
+            .store
             .live_slots(repo_id)?
             .into_iter()
             .map(|slot| {
@@ -723,12 +747,16 @@ impl Shared {
                 };
                 Ok(SlotEntry {
                     window_id: core.store.slot_window(&slot.id)?,
+                    folded: core.store.fleet_folded(&slot.id)?,
                     slot,
                     workflow,
                     facts,
+                    fleet: FleetView::default(),
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        fleet::fill_views(&core.store, &mut entries)?;
+        Ok(entries)
     }
 
     fn emit_comments(&self, workflow_id: &str) {

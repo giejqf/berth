@@ -10,6 +10,8 @@ import { isAbsolute, resolve } from "node:path";
 import type { Logger } from "./log.js";
 import type { Emitter } from "./ndjson.js";
 import type {
+  AnsweredBy,
+  AnswerSlotInput,
   AskUserInput,
   FollowUp,
   FollowUpInput,
@@ -65,6 +67,41 @@ export interface Round {
   command?: boolean;
 }
 
+/** An answer to a question, or the decisions on a review, and whose it is:
+ * the user's when it doesn't say (ADR 0043). */
+export interface Answer {
+  text: string;
+  by?: AnsweredBy;
+}
+
+/** What goes with a stack owner's suggestion: the user decides later. */
+export const SUGGESTION_NOTE =
+  "This one is the user's to decide, and they decide later. Go on with the suggestion now, without waiting, and keep what depends on it easy to change: if they decide otherwise, a message tells you.";
+
+/** How the agent reads the answer to its question. */
+export function answerText({ text, by }: Answer): string {
+  switch (by) {
+    case "owner":
+      return `The stack owner answered: ${text}`;
+    case "suggestion":
+      return `The stack owner suggests: ${text}\n\n${SUGGESTION_NOTE}`;
+    default:
+      return `The user answered: ${text}`;
+  }
+}
+
+/** How the agent reads the decisions on its review findings. */
+export function decisionsText({ text, by }: Answer): string {
+  switch (by) {
+    case "owner":
+      return `The stack owner's decisions on your findings:\n${text}`;
+    case "suggestion":
+      return `What the stack owner suggests on your findings:\n${text}\n\n${SUGGESTION_NOTE}`;
+    default:
+      return `The user's decisions on your findings:\n${text}`;
+  }
+}
+
 export interface Pending<T> {
   resolve(value: T): void;
   reject(err: Error): void;
@@ -77,10 +114,11 @@ export interface Lane {
 }
 
 export abstract class BerthHost implements ToolHost {
-  protected readonly questions = new Map<string, Pending<string>>();
-  protected readonly reviews = new Map<string, Pending<string>>();
-  protected readonly slotRequests = new Map<string, Pending<RequestSlotResult>>();
-  /** `message_slot` calls waiting for the app to say where the message went. */
+  protected readonly questions = new Map<string, Pending<Answer>>();
+  protected readonly reviews = new Map<string, Pending<Answer>>();
+  protected readonly slotRequests = new Map<string, Pending<ToolOutcome>>();
+  /** `message_slot` and `answer_slot` calls waiting for the app to say what
+   * became of them. */
   protected readonly slotMessages = new Map<string, Pending<ToolOutcome>>();
   /** claude.ai artifacts this session published with Claude Code's Artifact
    * tool: link → title, for an Outcome that names one (ADR 0020). */
@@ -111,7 +149,7 @@ export abstract class BerthHost implements ToolHost {
       for (const p of pending.values()) p.reject(new Error(why));
       pending.clear();
     }
-    for (const p of this.slotRequests.values()) p.resolve({ approved: false });
+    for (const p of this.slotRequests.values()) p.resolve({ ok: true, text: JSON.stringify({ approved: false }) });
     this.slotRequests.clear();
     this.settleSlotMessages(messagesWhy);
   }
@@ -142,27 +180,28 @@ export abstract class BerthHost implements ToolHost {
     this.endRound("unterminated");
   }
 
-  answer(questionId: string, text: string): void {
+  answer(questionId: string, text: string, by?: AnsweredBy): void {
     const pending = this.questions.get(questionId);
     if (!pending) {
       this.error(`no pending question ${questionId}`, false);
       return;
     }
     this.questions.delete(questionId);
-    pending.resolve(text);
+    pending.resolve({ text, by });
   }
 
-  answerReview(reviewId: string, text: string): void {
+  answerReview(reviewId: string, text: string, by?: AnsweredBy): void {
     const pending = this.reviews.get(reviewId);
     if (!pending) {
       this.error(`no pending review ${reviewId}`, false);
       return;
     }
     this.reviews.delete(reviewId);
-    pending.resolve(text);
+    pending.resolve({ text, by });
   }
 
-  /** The app routed a `message_slot` call: its result is what the agent reads. */
+  /** The app saw to a `message_slot` or `answer_slot` call: its result is
+   * what the agent reads. */
   resolveSlotMessage(requestId: string, ok: boolean, text: string): void {
     const pending = this.slotMessages.get(requestId);
     if (!pending) {
@@ -178,14 +217,23 @@ export abstract class BerthHost implements ToolHost {
     this.slotMessages.clear();
   }
 
-  resolveSlotRequest(requestId: string, approved: boolean, slotId?: string): void {
+  resolveSlotRequest(requestId: string, answer: { approved: boolean; slotId?: string; number?: number; error?: string }): void {
     const pending = this.slotRequests.get(requestId);
     if (!pending) {
       this.error(`no pending slot request ${requestId}`, false);
       return;
     }
     this.slotRequests.delete(requestId);
-    pending.resolve(slotId ? { approved, slot_id: slotId } : { approved });
+    if (answer.error) {
+      pending.resolve({ ok: false, error: `The slot was not created: ${answer.error}` });
+      return;
+    }
+    const result: RequestSlotResult = {
+      approved: answer.approved,
+      ...(answer.slotId ? { slot_id: answer.slotId } : {}),
+      ...(answer.number === undefined ? {} : { number: answer.number }),
+    };
+    pending.resolve({ ok: true, text: JSON.stringify(result) });
   }
 
   protected error(message: string, fatal: boolean, replyTo?: string): void {
@@ -226,7 +274,7 @@ export abstract class BerthHost implements ToolHost {
     const rejected = this.claimTerminal("ask_user");
     if (rejected) return { ok: false, error: rejected };
     const questionId = randomUUID();
-    const answer = new Promise<string>((resolve, reject) => this.questions.set(questionId, { resolve, reject }));
+    const answer = new Promise<Answer>((resolve, reject) => this.questions.set(questionId, { resolve, reject }));
     this.emitter.emit({
       type: "node.question",
       question_id: questionId,
@@ -235,8 +283,7 @@ export abstract class BerthHost implements ToolHost {
       allow_free_text: input.allow_free_text ?? true,
     });
     try {
-      const text = await answer;
-      return { ok: true, text: `The user answered: ${text}` };
+      return { ok: true, text: answerText(await answer) };
     } catch (e) {
       return { ok: false, error: (e as Error).message };
     } finally {
@@ -252,7 +299,7 @@ export abstract class BerthHost implements ToolHost {
     const rejected = this.claimTerminal("present_review");
     if (rejected) return { ok: false, error: rejected };
     const reviewId = randomUUID();
-    const decisions = new Promise<string>((resolve, reject) => this.reviews.set(reviewId, { resolve, reject }));
+    const decisions = new Promise<Answer>((resolve, reject) => this.reviews.set(reviewId, { resolve, reject }));
     this.emitter.emit({
       type: "node.review",
       review_id: reviewId,
@@ -260,8 +307,7 @@ export abstract class BerthHost implements ToolHost {
       ...(input.summary ? { summary: input.summary } : {}),
     });
     try {
-      const text = await decisions;
-      return { ok: true, text: `The user's decisions on your findings:\n${text}` };
+      return { ok: true, text: decisionsText(await decisions) };
     } catch (e) {
       return { ok: false, error: (e as Error).message };
     } finally {
@@ -355,12 +401,31 @@ export abstract class BerthHost implements ToolHost {
     return routed;
   }
 
+  async answerSlot(input: AnswerSlotInput, call: CallContext): Promise<ToolOutcome> {
+    if ((await this.lane(call, input, "answer_slot")).inSubagent) {
+      return { ok: false, error: SUBAGENT_TOOL_ERROR };
+    }
+    const requestId = randomUUID();
+    const answered = new Promise<ToolOutcome>((resolve, reject) =>
+      this.slotMessages.set(requestId, { resolve, reject }),
+    );
+    this.emitter.emit({
+      type: "slot.answer",
+      request_id: requestId,
+      slot: input.slot,
+      ...(input.answer === undefined ? {} : { answer: input.answer }),
+      ...(input.decisions ? { decisions: input.decisions } : {}),
+      ...(input.raise_to_user ? { raise_to_user: input.raise_to_user } : {}),
+    });
+    return answered;
+  }
+
   async requestSlot(input: RequestSlotInput, call: CallContext): Promise<ToolOutcome> {
     if ((await this.lane(call, input, "request_slot")).inSubagent) {
       return { ok: false, error: SUBAGENT_TOOL_ERROR };
     }
     const requestId = randomUUID();
-    const resolved = new Promise<RequestSlotResult>((resolve, reject) =>
+    const resolved = new Promise<ToolOutcome>((resolve, reject) =>
       this.slotRequests.set(requestId, { resolve, reject }),
     );
     this.emitter.emit({
@@ -370,8 +435,7 @@ export abstract class BerthHost implements ToolHost {
       purpose: input.purpose,
       ...(input.from_follow_up ? { from_follow_up: input.from_follow_up } : {}),
     });
-    const r = await resolved;
-    return { ok: true, text: JSON.stringify(r) };
+    return resolved;
   }
 
   protected newRound(): Round {

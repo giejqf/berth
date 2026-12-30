@@ -7,7 +7,7 @@ import { createLogger, type Logger } from "./log.js";
 import { NdjsonWriter, parseAppMessage, readLines, type Emitter } from "./ndjson.js";
 import { PiSession, type PiSessionDeps } from "./pi.js";
 import { takeApiKey } from "./pi-load.js";
-import type { AppMessage, Effort, SessionResume, SessionStart, TurnAttachment } from "./protocol.js";
+import type { AnsweredBy, AppMessage, Effort, SessionResume, SessionStart, TurnAttachment } from "./protocol.js";
 import { Session, type QueryFn } from "./session.js";
 
 /** What the app's messages drive: either agent's session. */
@@ -18,10 +18,13 @@ export interface AgentRunner {
   turn(text: string, attachments?: TurnAttachment[], uuid?: string): void;
   interrupt(): Promise<void>;
   stop(): void;
-  answer(questionId: string, text: string): void;
-  answerReview(reviewId: string, text: string): void;
+  answer(questionId: string, text: string, by?: AnsweredBy): void;
+  answerReview(reviewId: string, text: string, by?: AnsweredBy): void;
   resolveSlotMessage(requestId: string, ok: boolean, text: string): void;
-  resolveSlotRequest(requestId: string, approved: boolean, slotId?: string): void;
+  resolveSlotRequest(
+    requestId: string,
+    answer: { approved: boolean; slotId?: string; number?: number; error?: string },
+  ): void;
   configure(model: string | null, effort: Effort | null): Promise<void>;
   background(toolUseId?: string): Promise<void>;
   stopTask(taskId: string): Promise<void>;
@@ -44,16 +47,21 @@ export function dispatch(session: AgentRunner, msg: AppMessage, emitter: Emitter
       session.stop();
       break;
     case "question.answer":
-      session.answer(msg.question_id, msg.text);
+      session.answer(msg.question_id, msg.text, msg.by);
       break;
     case "review.answer":
-      session.answerReview(msg.review_id, msg.text);
+      session.answerReview(msg.review_id, msg.text, msg.by);
       break;
     case "slot_message.sent":
       session.resolveSlotMessage(msg.request_id, msg.ok, msg.text);
       break;
     case "slot_request.resolved":
-      session.resolveSlotRequest(msg.request_id, msg.approved, msg.slot_id);
+      session.resolveSlotRequest(msg.request_id, {
+        approved: msg.approved,
+        slotId: msg.slot_id,
+        number: msg.number,
+        error: msg.error,
+      });
       break;
     case "session.configure":
       void session.configure(msg.model, msg.effort);

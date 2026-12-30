@@ -8,8 +8,8 @@ use berth_core::{
     ids::{new_id, now_ms},
 };
 use berth_protocol::{
-    Agent, BranchCollected, BranchSpawned, BranchStatus, Decision, DiffPreset, DiffSide,
-    FindingAction, FindingInput, FindingLevel, NodeArtifact, NodeDecision, NodeOutcome,
+    Agent, AnsweredBy, BranchCollected, BranchSpawned, BranchStatus, Decision, DiffPreset,
+    DiffSide, FindingAction, FindingInput, FindingLevel, NodeArtifact, NodeDecision, NodeOutcome,
     NodePayload, NodeQuestion, NodeReview, NodeSummary, Origin, OriginKind, Outcome, OutcomeKind,
     RawEvent, RoundEnded, SessionCost, SessionError, SessionStarted, SidecarToApp, Summary,
     TerminalKind,
@@ -240,12 +240,13 @@ fn questions_answer_live_or_as_turn_after_restart() {
         "q1"
     );
 
-    let d = engine.answer(&store, &wf, "q1", "sqlite").unwrap();
+    let (d, _) = engine.answer(&store, &wf, "q1", "sqlite").unwrap();
     assert_eq!(
         d,
         AnswerDelivery::Answer {
             question_id: "q1".into(),
-            text: "sqlite".into()
+            text: "sqlite".into(),
+            by: AnsweredBy::User,
         }
     );
     assert_eq!(store.workflow(&wf).unwrap().state, WorkflowState::Running);
@@ -269,7 +270,7 @@ fn questions_answer_live_or_as_turn_after_restart() {
         Some("crashed")
     );
     engine.session_started(&wf);
-    let d = engine.answer(&store, &wf, "q2", "postgres").unwrap();
+    let (d, _) = engine.answer(&store, &wf, "q2", "postgres").unwrap();
     let AnswerDelivery::Turn(text) = d else {
         panic!("{d:?}")
     };
@@ -343,7 +344,7 @@ fn reviews_wait_for_a_decision_on_every_finding() {
             )
             .is_err()
     );
-    let d = engine
+    let (d, _) = engine
         .answer_review(
             &store,
             &wf,
@@ -354,7 +355,10 @@ fn reviews_wait_for_a_decision_on_every_finding() {
             ],
         )
         .unwrap();
-    let AnswerDelivery::Review { review_id, text } = d else {
+    let AnswerDelivery::Review {
+        review_id, text, ..
+    } = d
+    else {
         panic!("{d:?}")
     };
     assert_eq!(review_id, "r1");
@@ -384,7 +388,7 @@ fn reviews_wait_for_a_decision_on_every_finding() {
     engine.apply(&store, &wf, &review("r2")).unwrap();
     engine.sidecar_exited(&store, &wf, None).unwrap();
     engine.session_started(&wf);
-    let d = engine
+    let (d, _) = engine
         .answer_review(&store, &wf, "r2", &[fix.clone(), fix])
         .unwrap();
     let AnswerDelivery::Turn(text) = d else {
@@ -1806,6 +1810,7 @@ fn messages_between_slots_wake_join_and_stop_at_the_guard() {
         workflow: &from,
         name: "Fix it",
         branch: "berth/fix",
+        stack_owner: false,
     };
     let posted = engine
         .post_message(
@@ -1851,6 +1856,7 @@ fn messages_between_slots_wake_join_and_stop_at_the_guard() {
         workflow: &from,
         name: "Build the API",
         branch: "berth/api",
+        stack_owner: false,
     };
     engine
         .post_message(
@@ -1885,6 +1891,7 @@ fn messages_between_slots_wake_join_and_stop_at_the_guard() {
         workflow: &from,
         name: "Fix it",
         branch: "berth/fix",
+        stack_owner: false,
     };
     let held = engine
         .post_message(

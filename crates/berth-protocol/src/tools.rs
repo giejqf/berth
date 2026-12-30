@@ -23,10 +23,11 @@ pub enum ToolName {
     PresentReview,
     Reply,
     MessageSlot,
+    AnswerSlot,
 }
 
 impl ToolName {
-    pub const ALL: [ToolName; 9] = [
+    pub const ALL: [ToolName; 10] = [
         Self::RecordDecision,
         Self::AskUser,
         Self::WriteSummary,
@@ -36,6 +37,7 @@ impl ToolName {
         Self::PresentReview,
         Self::Reply,
         Self::MessageSlot,
+        Self::AnswerSlot,
     ];
 
     #[must_use]
@@ -50,6 +52,7 @@ impl ToolName {
             Self::PresentReview => "present_review",
             Self::Reply => "reply",
             Self::MessageSlot => "message_slot",
+            Self::AnswerSlot => "answer_slot",
         }
     }
 
@@ -99,8 +102,9 @@ impl ToolName {
             }
             Self::RequestSlot => {
                 "Ask the app to create a new slot with its own workflow (for example to pursue a \
-                 follow-up in parallel). The user must approve. The current workflow continues \
-                 here."
+                 follow-up in parallel). The current workflow continues here. The user must \
+                 approve, unless you are the stack owner of a fleet: then the slot starts at \
+                 once, managed by you, and `purpose` is all its agent knows of the task."
             }
             Self::PresentArtifact => {
                 "Show the user a file you made: a screenshot, a screen recording, a rendered chart or \
@@ -133,6 +137,16 @@ impl ToolName {
                  sees it in both slots. Don't fix the other slot's code yourself. Any answer comes back to you \
                  as a message. The result says whether it was delivered or is held for the \
                  user. Non-blocking; not a terminal tool."
+            }
+            Self::AnswerSlot => {
+                "Answer what a slot you manage asked: its agent waits for you. For a question, \
+                 give `answer`: one of its options, or your own words. For code review findings, \
+                 give `decisions`, one per finding by its number: fix, dismiss, or decide with a \
+                 `note` that says what to do; a finding you leave out goes as its agent suggests. \
+                 When the call is the user's and not yours to make, still give the answer you \
+                 would suggest, and say in `raise_to_user` what they have to decide and why: the \
+                 slot goes on with your suggestion at once, and the user confirms or changes it \
+                 when they like. Non-blocking; not a terminal tool."
             }
         }
     }
@@ -249,6 +263,34 @@ pub struct PresentReviewInput {
     pub summary: Option<String>,
 }
 
+/// A stack owner's decision on one of a review's findings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FindingDecision {
+    /// The finding's number, from 1.
+    pub finding: u32,
+    pub action: FindingAction,
+    /// What to do, for `decide`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AnswerSlotInput {
+    /// The managed slot that asked: its number ("2", "slot 2"), name or title.
+    pub slot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub decisions: Option<Vec<FindingDecision>>,
+    /// What the user has to decide, and why: the answer is a suggestion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub raise_to_user: Option<String>,
+}
+
 /// What `request_slot` returns to the agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RequestSlotResult {
@@ -256,4 +298,8 @@ pub struct RequestSlotResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub slot_id: Option<String>,
+    /// The new slot's number, which the other tools take ("slot 4").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub number: Option<u32>,
 }

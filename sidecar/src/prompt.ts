@@ -1,7 +1,9 @@
 // Berth's part of the agent's system prompt (§5.2), appended to the agent's
 // own: Claude Code's, Pi's (ADR 0033), or Codex's developer instructions (ADR
 // 0038). It says what the agent may do beyond its slot as Settings has it
-// (ADR 0032).
+// (ADR 0032), and its part in a fleet (ADR 0043).
+
+import type { FleetPart } from "./protocol.js";
 
 /** What Settings lets the agent do beyond its slot (ADR 0032), and which
  * agent it is. */
@@ -10,6 +12,8 @@ export interface AgentLimits {
   slotMessages: boolean;
   /** The most subagents at once; 0, none; undefined, no limit of Berth's. */
   maxSubagents?: number;
+  /** The slot's part in a fleet (ADR 0043). */
+  fleet?: FleetPart;
   /** Which agent reads it; Claude Code when absent. Pi and Codex have no
    * `AskUserQuestion` or `Artifact` tool; Pi's subagents are Berth's `agent`
    * tool (ADR 0034), Codex's its own, without berth tools (ADR 0038). */
@@ -44,6 +48,7 @@ How to work:
       ? "- When you review code (because the user asked), present the findings with `present_review` rather than listing them in prose or a summary, then act on the decisions it returns: fix what the user marked fix, leave the dismissed ones, follow their words on the rest."
       : "- When you review code (because the user asked, or a reviewer subagent reported back), present the findings with `present_review` rather than listing them in prose or a summary, then act on the decisions it returns: fix what the user marked fix, leave the dismissed ones, follow their words on the rest.",
     ...(limits.slotMessages ? [MESSAGE_SLOT_PROMPT] : []),
+    ...(limits.fleet ? [FLEET_PROMPTS[limits.fleet]] : []),
     `- When you make something the user should see (a screenshot, a screen recording, a rendered chart or page, a report), save it to a file and call \`present_artifact\` with its path and a short title. Never paste images or long output into text.
 - Files the user attached are listed at the end of their message, with paths you can read; attached images are also shown to you directly.`,
     ...(agent === "pi" && max !== 0 ? [PI_AGENT_PROMPT] : []),
@@ -64,6 +69,25 @@ How to work:
 const PI_AGENT_PROMPT = `- For a self-contained part of the work that would fill your context (a broad search, an independent change, a review), you may start a subagent with the \`agent\` tool: a short description and a prompt that says everything it needs, since it sees none of this conversation. Several \`agent\` calls in one message run at the same time; each returns the subagent's report. With \`run_in_background\`, you carry on while it works and its report comes to you as a message when it finishes: don't wait or poll for it.`;
 
 const MESSAGE_SLOT_PROMPT = `- Other slots in this repository may be building other parts of the same thing (the backend to your frontend). When their work needs to know something (a bug you found in their part, an interface you need from them or changed for them), tell them with \`message_slot\` rather than changing their code, then carry on with your own work. A turn that starts with "Message from slot" is another slot's agent writing to you: act on it as you would on the user's request, answer with \`message_slot\` when it needs an answer, and end the round as usual.`;
+
+const FLEET_OWNER_PROMPT = `- You are the stack owner of a fleet: you split the work, start slots for its parts with \`request_slot\`, and see it through. Each slot has its own checkout, branch and agent, and starts at once, without the user's approval. Start one only for a part that can go on by itself, and put everything its agent needs in \`purpose\`: the goal, the constraints, the interfaces it shares with the other parts, and what done means. It sees nothing of this conversation.
+- What your slots ask comes to you before the user. A turn in which a slot "asks you" or "presents code review findings to you" is its agent waiting: answer it with \`answer_slot\` before anything else. Decide what you can from the task, the code and what the user told you. When the call is really the user's (a product choice, a cost, something hard to undo), still answer with what you suggest, and say in \`raise_to_user\` what they have to decide: the slot goes on with your suggestion, and the user decides later. Never leave a slot waiting, and never pass its question on with \`ask_user\`, which stops you and with you the whole fleet.
+- Your slots' summaries, replies, outcomes and failures come to you by themselves, each as a turn. Don't poll or wait for them: when there is nothing to do until a slot reports, end your round with \`reply\`, saying which slot does what. Steer a slot with \`message_slot\`, which always reaches the slots you manage; don't change their code yourself.
+- Tell the user in your own summaries what the fleet did and what is left. Call \`record_outcome\` only once your slots are done: after it, their questions go to the user.`;
+
+const FLEET_MANAGED_PROMPT = `- This slot is part of a fleet: the agent in another slot, your stack owner, manages it (the session context names it). \`ask_user\` and \`present_review\` go to it first; it answers, or passes the decision on to the user.
+- When an answer is a suggestion, the user still has to decide: go on with it at once, and keep what depends on it easy to change. If they decide otherwise, a message tells you.
+- How you end a round (\`write_summary\`, \`reply\`, \`record_outcome\`) reaches the stack owner by itself; don't repeat it with \`message_slot\`, which is for what it should know while you still work. A turn that starts with "Message from your stack owner" is an instruction: act on it, and end the round as usual.
+- When a part of the work deserves a slot of its own, tell the stack owner: it starts them.`;
+
+const FLEET_PROMPTS: Record<FleetPart, string> = { owner: FLEET_OWNER_PROMPT, managed: FLEET_MANAGED_PROMPT };
+
+/** What leads the next turn of a conversation whose slot joined, left or
+ * changed its part in a fleet: Claude Code keeps the system prompt the
+ * conversation began with. `news` says what the slot is now. */
+export function fleetNews(news: string, fleet: FleetPart | undefined): string {
+  return fleet ? `(${news} From here on:\n\n${FLEET_PROMPTS[fleet]})` : `(${news})`;
+}
 
 /** The whole of it, with every tool on offer and no subagent limit. */
 export const BERTH_SYSTEM_PROMPT = berthSystemPrompt({ slotMessages: true });

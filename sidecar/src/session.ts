@@ -33,7 +33,7 @@ import {
   quotaFromUsage,
 } from "./usage.js";
 import { BerthHost, SLASH_COMMAND, artifactLink, type Lane } from "./host.js";
-import { berthSystemPrompt, skillsPrompt, subagentLimitText, type AgentLimits } from "./prompt.js";
+import { berthSystemPrompt, fleetNews, skillsPrompt, subagentLimitText, type AgentLimits } from "./prompt.js";
 import { berthToolName, createBerthServer, type CallContext } from "./tools.js";
 import { VERSION } from "./version.js";
 
@@ -114,6 +114,9 @@ export class Session extends BerthHost {
   private readonly toolUseWaiters = new Map<string, Array<(t: ObservedToolUse) => void>>();
   /** The most subagents at once, as the app said at the start (ADR 0032). */
   private maxSubagents?: number;
+  /** What the conversation has yet to hear about its part in a fleet; leads
+   * its next turn (ADR 0043). */
+  private fleetNews?: string;
   /** Agent calls the limit let through, until their branch collects. */
   private readonly admitted = new Set<string>();
   /** Agent calls the limit held back, with what the agent read. */
@@ -161,6 +164,7 @@ export class Session extends BerthHost {
     const dropsTurn = "drops_turn" in msg && resumeAt ? msg.drops_turn : undefined;
     if (resume) this.claudeSessionId = resume;
     this.launch = { msg, resume };
+    if (msg.fleet_news) this.fleetNews = fleetNews(msg.fleet_news, msg.fleet);
     if (dropsTurn) this.replay = [];
     this.q = this.queryFn({ prompt: this.input, options: this.options(msg, resume, resumeAt, dropsTurn) });
     this.consuming = this.consume(this.q);
@@ -213,11 +217,15 @@ export class Session extends BerthHost {
     }
     // A turn sent while a round runs joins it (ADR 0018): Claude Code folds
     // it into the running turn between tool rounds, or runs it right after.
+    const command = SLASH_COMMAND.test(text.trimStart());
     if (!this.round) {
       this.round = this.newRound();
-      this.round.command = SLASH_COMMAND.test(text.trimStart());
+      this.round.command = command;
     }
-    this.push(text, attachments, uuid);
+    // A command goes as typed; the news waits for the next turn.
+    const news = command ? undefined : this.fleetNews;
+    if (news) this.fleetNews = undefined;
+    this.push(news ? `${news}\n\n${text}` : text, attachments, uuid);
   }
 
   /** Move running foreground tool calls to the background (all of them, or
@@ -268,6 +276,7 @@ export class Session extends BerthHost {
     const limits: AgentLimits = {
       slotMessages: msg.slot_messages !== false,
       ...(msg.max_subagents === undefined ? {} : { maxSubagents: msg.max_subagents }),
+      ...(msg.fleet ? { fleet: msg.fleet } : {}),
     };
     this.maxSubagents = limits.maxSubagents;
     const append = [berthSystemPrompt(limits) + skills, msg.system_prompt]
@@ -279,7 +288,7 @@ export class Session extends BerthHost {
       // Always auto-approve (§1.6): isolation is the slot's job.
       permissionMode: "bypassPermissions",
       allowDangerouslySkipPermissions: true,
-      mcpServers: { berth: createBerthServer(this, { slotMessages: limits.slotMessages }) },
+      mcpServers: { berth: createBerthServer(this, { slotMessages: limits.slotMessages, fleet: limits.fleet }) },
       allowedTools: ["mcp__berth__*", ...msg.allowed_tools],
       // Without subagents, Claude Code's Agent tool isn't on offer (ADR 0032).
       disallowedTools: ["AskUserQuestion", ...(limits.maxSubagents === 0 ? AGENT_TOOLS : [])],
