@@ -52,6 +52,7 @@ pub enum Row {
 pub struct RowCtx {
     pub view: Arc<WorkflowView>,
     pub rows: Rc<Vec<Row>>,
+    pub(super) pull: Option<Arc<super::pulls::Watch>>,
     pub expanded: HashSet<String>,
     pub more: HashSet<String>,
     pub activity: Option<RoundActivity>,
@@ -2040,6 +2041,12 @@ fn outcome(t: &Tokens, node: &Node, o: &Outcome, ctx: &RowCtx, line: bool) -> Di
         .py(px(12.))
         .child(rich(t, &o.summary, t.text))
         .child(meta);
+    if o.kind == OutcomeKind::Pr
+        && !o.r#ref.trim().is_empty()
+        && ctx.view.workflow.state == WorkflowState::Closed
+    {
+        body = body.child(super::pulls::panel(t, ctx, &o.r#ref));
+    }
     if !o.follow_ups.is_empty() {
         body = body.child(follow_ups(t, &o.follow_ups, ctx, true));
     }

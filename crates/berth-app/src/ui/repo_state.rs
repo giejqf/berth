@@ -79,6 +79,7 @@ pub struct RepoState {
     pub repo_slots: Vec<SlotEntry>,
     pub selected_slot: Option<String>,
     pub views: HashMap<String, Arc<WorkflowView>>,
+    pub(super) pulls: HashMap<String, Arc<super::pulls::Watch>>,
     /// The open round's activity, per workflow.
     pub activity: HashMap<String, RoundActivity>,
     pub diffs: HashMap<String, Arc<DiffResult>>,
@@ -270,7 +271,7 @@ impl RepoState {
             })
             .or(slots.last())
             .map(|s| s.slot.id.clone());
-        let this = Self {
+        let mut this = Self {
             backend,
             snapshot,
             window_id,
@@ -278,6 +279,7 @@ impl RepoState {
             repo_slots,
             selected_slot,
             views: HashMap::new(),
+            pulls: HashMap::new(),
             activity: HashMap::new(),
             diffs: HashMap::new(),
             diff_loading: HashMap::new(),
@@ -307,6 +309,7 @@ impl RepoState {
             review_open: false,
             show_archived: false,
         };
+        this.refresh_pulls();
         if let Some(wf) = this.selected_workflow_id() {
             this.backend.send(Command::LoadWorkflow { workflow_id: wf });
         }
@@ -356,6 +359,7 @@ impl RepoState {
 
     pub fn select_slot(&mut self, slot_id: String, cx: &mut Context<'_, Self>) {
         self.selected_slot = Some(slot_id);
+        self.refresh_pulls();
         if let Some(wf) = self.selected_workflow_id() {
             self.backend.send(Command::LoadWorkflow { workflow_id: wf });
         }
@@ -603,6 +607,14 @@ impl RepoState {
             .map(|s| s.slot.id.as_str())
             .collect();
         self.terminals.retain(|id, _| live.contains(id.as_str()));
+        self.pulls.retain(|id, _| {
+            self.slots.iter().any(|e| {
+                e.workflow
+                    .as_ref()
+                    .is_some_and(|w| &w.id == id && w.state == WorkflowState::Closed)
+            })
+        });
+        self.refresh_pulls();
         cx.notify();
     }
 

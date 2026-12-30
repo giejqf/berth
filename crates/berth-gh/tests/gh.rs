@@ -22,6 +22,11 @@ impl Fixture {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gh");
         let bin = tmp.path().join("gh");
         fs::copy(&src, &bin).unwrap();
+        fs::copy(
+            src.with_file_name("pull.json"),
+            tmp.path().join("pull.json"),
+        )
+        .unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         fs::create_dir(tmp.path().join("repo")).unwrap();
         Self { tmp, bin }
@@ -413,4 +418,69 @@ async fn bad_json_maps_to_json_error() {
         GhError::Json { context, .. } => assert_eq!(context, "gh pr list"),
         other => panic!("expected Json, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn pull_report_combines_checks_requests_and_current_feedback() {
+    let f = Fixture::new();
+    let p = f
+        .gh()
+        .pull_report("https://github.com/example/project/pull/42")
+        .await
+        .unwrap();
+    assert!(
+        f.args()
+            .contains("api graphql -F owner={owner} -F name={repo} -F number=42")
+    );
+    assert!(p.failing() && p.needs_review_work());
+    assert_eq!(p.failed.len(), 2);
+    assert_eq!(p.pending, 1);
+    assert_eq!(p.failed[1].name, "Coverage");
+    assert_eq!(p.requested, ["sam", "search-team"]);
+    assert_eq!(p.mergeable, "CONFLICTING");
+    assert_eq!(p.feedback.len(), 2);
+    assert!(p.feedback[0].contains("src/search.rs:34"));
+    assert!(p.feedback[0].contains("@alice") && p.feedback[0].contains("Invalidate on write."));
+    assert!(p.feedback[1].contains("Add a regression test."));
+}
+
+#[tokio::test]
+async fn pull_report_rejects_the_same_number_in_a_different_repository() {
+    let f = Fixture::new();
+    assert!(matches!(
+        f.gh()
+            .pull_report("https://github.com/other/project/pull/42")
+            .await,
+        Err(GhError::WrongPull)
+    ));
+    assert!(matches!(
+        f.gh().pull_report("#23").await,
+        Err(GhError::WrongPull)
+    ));
+    assert!(matches!(
+        f.gh_mode("unauth").pull_report("42").await,
+        Err(GhError::NotAuthenticated(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_pr_without_checks_or_reviews_is_not_a_failure() {
+    let f = Fixture::new();
+    let path = f.tmp.path().join("pull.json");
+    let mut response: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let pr = &mut response["data"]["repository"]["pullRequest"];
+    for field in [
+        "commits",
+        "reviewDecision",
+        "latestReviews",
+        "reviewThreads",
+        "reviewRequests",
+    ] {
+        pr[field] = serde_json::Value::Null;
+    }
+    fs::write(path, response.to_string()).unwrap();
+    let p = f.gh().pull_report("#42").await.unwrap();
+    assert!(!p.failing() && !p.needs_review_work());
+    assert_eq!(p.checks, 0);
 }

@@ -17,6 +17,7 @@ mod motion;
 mod new_workflow;
 mod nodes;
 mod palette;
+mod pulls;
 mod rename_slot;
 mod repo_state;
 mod repo_window;
@@ -458,6 +459,15 @@ fn route(event: UiEvent, cx: &mut App) {
                     s.commands = commands;
                     cx.notify();
                 });
+            }
+        }
+        UiEvent::PullChecked {
+            repo_id,
+            workflow_id,
+            result,
+        } => {
+            for state in repo_states(&repo_id, cx) {
+                state.update(cx, |s, cx| s.pull_checked(&workflow_id, result.clone(), cx));
             }
         }
         UiEvent::Slots { repo_id, slots } => {

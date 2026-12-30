@@ -182,6 +182,9 @@ pub fn rail_lines(entry: &SlotEntry, state: &RepoState) -> (String, String) {
                     Some((OutcomeKind::ClaudeArtifact, _)) => "Artifact published".to_owned(),
                     Some((OutcomeKind::None, _)) | None => "Closed".to_owned(),
                 };
+                if let Some(status) = state.pulls.get(&w.id).and_then(|p| p.headline()) {
+                    return (title, format!("{what} · {status}"));
+                }
                 let n = f.outcome.as_ref().map_or(0, |o| o.follow_ups.len());
                 if n > 0 {
                     format!("{what} · {}", plural(n, "follow-up", "follow-ups"))

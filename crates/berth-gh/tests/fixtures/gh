@@ -50,6 +50,9 @@ has_arg() {
 }
 
 case "$cmd" in
+  "api graphql")
+    cat "$(dirname "$0")/pull.json"
+    ;;
   "auth status")
     cat <<'EOF'
 github.com

@@ -444,6 +444,18 @@ impl Shared {
         if slot.repo_id != req.repo_id {
             return Err(anyhow!("that slot belongs to another repository"));
         }
+        // A follow-up may only take over its own closed workflow. A
+        // delayed request must never close a newer conversation.
+        let check_source = |latest: Option<&Workflow>| -> Result<()> {
+            if let Some(from) = &req.from_workflow {
+                anyhow::ensure!(
+                    latest.is_some_and(|w| &w.id == from && !w.state.is_open()),
+                    "This slot has already moved on to another conversation."
+                );
+            }
+            Ok(())
+        };
+        check_source(latest.as_ref())?;
         let closes = slot
             .reuse(latest.as_ref())
             .map_err(|blocked| anyhow!(blocked.reason()))?;
@@ -466,6 +478,10 @@ impl Shared {
         let agent = self.starting_agent(req, &slot.placement, &repo_path);
         let (wf, slot) = {
             let core = self.core();
+            // Recheck after the asynchronous branch read, under the same lock as creation.
+            if req.from_workflow.is_some() {
+                check_source(core.store.workflows_for_slot(slot_id)?.last())?;
+            }
             let wf = Engine::create_workflow(&core.store, slot_id, origin.clone())?;
             if let Some(from) = &req.from_workflow {
                 core.store.set_workflow_from(&wf.id, from)?;

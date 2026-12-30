@@ -12,6 +12,7 @@ mod launch;
 mod messages;
 mod npm_install;
 mod provider;
+mod pulls;
 mod review;
 mod session;
 mod slots;
@@ -66,6 +67,7 @@ struct RepoCtx {
 }
 
 pub(crate) struct Shared {
+    pull_reads: tokio::sync::Semaphore,
     core: Mutex<Core>,
     repos: Mutex<HashMap<String, RepoCtx>>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -132,6 +134,7 @@ pub fn start(rt: &tokio::runtime::Handle, ui: UnboundedSender<UiEvent>) -> Resul
     let launch = SidecarLaunch::resolve();
     tracing::info!(program = %launch.program.display(), args = ?launch.args, "sidecar launch");
     let shared = Arc::new(Shared {
+        pull_reads: tokio::sync::Semaphore::new(3),
         core: Mutex::new(Core { store, engine }),
         repos: Mutex::default(),
         sessions: Mutex::default(),
@@ -248,6 +251,7 @@ impl Shared {
             | Command::PostCommentsToPr { workflow_id }
             | Command::LoadDetails { workflow_id, .. }
             | Command::LoadRoundDetails { workflow_id }
+            | Command::CheckPull { workflow_id, .. }
             | Command::FollowUpToSlot { workflow_id, .. } => workflow_id.clone(),
             Command::LoadDiff(r) => r.workflow_id.clone(),
             Command::AddReviewComment(c) => c.workflow_id.clone(),
@@ -312,6 +316,10 @@ impl Shared {
                 self.emit_slots(&repo_id);
                 Ok(())
             }
+            Command::CheckPull {
+                workflow_id,
+                action,
+            } => self.check_pull(&workflow_id, action).await,
             Command::NewWorkflow(req) => {
                 let (wf, _slot) = self.prepare_workflow(&req).await?;
                 self.provision(&wf).await

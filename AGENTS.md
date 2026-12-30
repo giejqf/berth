@@ -705,6 +705,17 @@ What makes a diff readable (ADR 0026):
   comments", "Create slot from follow-up".
 - The agent also has `gh` on PATH and uses it directly. Outcome linking still goes
   through `record_outcome` so the app owns the association.
+- **PR monitoring** (ADR 0042, `berth-gh/src/pull.rs`, `backend/pulls.rs`,
+  `ui/pulls.rs`). A slot's latest closed PR outcome shows head checks,
+  requested reviewers, the review decision and merge conflicts. The rail
+  summarizes it. Each open window checks its slots through gh, including
+  SSH workspaces. Skip unselected archives, back off on failure, stop when
+  merged. Refresh is also available on the card.
+- **Fix failing checks** and **Address review comments** recheck GitHub
+  and start a fresh workflow on click in the same slot, on the same branch
+  and commit, linked to the original workflow. The PR origin carries the
+  relevant failed runs or review feedback. Never close a newer workflow to
+  make room for a delayed follow-up.
 
 ### 8.2 Connectors (user-owned, global)
 

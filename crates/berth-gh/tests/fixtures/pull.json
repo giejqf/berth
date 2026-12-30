@@ -1,0 +1,42 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "number": 42,
+        "url": "https://github.com/example/project/pull/42",
+        "title": "Add a cache to the search index",
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "search-cache",
+        "headRefOid": "f00ba4",
+        "baseRefName": "main",
+        "mergeable": "CONFLICTING",
+        "reviewDecision": "CHANGES_REQUESTED",
+        "reviewRequests": {"nodes": [
+          {"requestedReviewer":{"login":"sam"}},
+          {"requestedReviewer":{"slug":"search-team"}}
+        ]},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {
+          "state":"FAILURE",
+          "contexts": {"totalCount":5,"nodes":[
+            {"name":"Integration tests","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.com/example/project/actions/runs/12"},
+            {"context":"Coverage","state":"ERROR","targetUrl":"https://example.org/checks/42"},
+            {"name":"Build","conclusion":"SUCCESS"},
+            {"name":"Linux","conclusion":"SKIPPED"},
+            {"name":"Lint","status":"IN_PROGRESS","conclusion":null}
+          ]}
+        }}}]},
+        "latestReviews": {"nodes":[
+          {"author":{"login":"alice"},"state":"CHANGES_REQUESTED","body":"Add a regression test.","url":"https://example.org/reviews/11"},
+          {"author":null,"state":"DISMISSED","body":"Discard me"}
+        ]},
+        "reviewThreads": {"totalCount":3,"nodes":[
+          {"isResolved":false,"isOutdated":false,"path":"src/search.rs","line":34,
+           "comments":{"nodes":[{"author":{"login":"alice"},"body":"Invalidate on write.","url":"https://example.org/comments/3"}]}},
+          {"isResolved":true,"isOutdated":false,"comments":{"nodes":[{"body":"Resolved"}]}},
+          {"isResolved":false,"isOutdated":true,"comments":{"nodes":[{"body":"Old code"}]}}
+        ]}
+      }
+    }
+  }
+}

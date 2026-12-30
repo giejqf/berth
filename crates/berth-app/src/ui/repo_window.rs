@@ -183,6 +183,7 @@ impl RepoWindow {
             loop {
                 cx.background_executor().timer(CLOCK_TICK).await;
                 let alive = this.update(cx, |this, cx| {
+                    this.state.update(cx, |s, _| s.refresh_pulls());
                     this.rail.update(cx, |_, cx| cx.notify());
                     this.flow.update(cx, |_, cx| cx.notify());
                 });

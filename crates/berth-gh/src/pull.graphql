@@ -1,0 +1,32 @@
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number url title state isDraft headRefName headRefOid baseRefName mergeable reviewDecision
+      reviewRequests(first: 30) {
+        nodes { requestedReviewer { ... on User { login } ... on Team { slug } ... on Bot { login } } }
+      }
+      commits(last: 1) {
+        nodes { commit { statusCheckRollup {
+          state
+          contexts(first: 100) {
+            totalCount
+            nodes {
+              ... on CheckRun { name status conclusion detailsUrl }
+              ... on StatusContext { context state targetUrl }
+            }
+          }
+        } } }
+      }
+      latestReviews(first: 30) {
+        nodes { state author { login } body url }
+      }
+      reviewThreads(last: 50) {
+        totalCount
+        nodes {
+          isResolved isOutdated path line
+          comments(last: 3) { nodes { author { login } body url } }
+        }
+      }
+    }
+  }
+}

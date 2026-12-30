@@ -23,6 +23,10 @@ pub enum Command {
     RefreshRepo {
         repo_id: String,
     },
+    CheckPull {
+        workflow_id: String,
+        action: Option<PullAction>,
+    },
     NewWorkflow(NewWorkflow),
     SendPrompt {
         workflow_id: String,
@@ -248,7 +252,11 @@ impl Command {
     /// agent is not overtaken by the Interrupt sent after it.
     pub fn conversation(&self) -> Option<&str> {
         match self {
-            Self::SendPrompt { workflow_id, .. }
+            Self::CheckPull {
+                workflow_id,
+                action: Some(_),
+            }
+            | Self::SendPrompt { workflow_id, .. }
             | Self::Answer { workflow_id, .. }
             | Self::AnswerReview { workflow_id, .. }
             | Self::Rewind { workflow_id, .. }
@@ -717,6 +725,21 @@ pub enum ToastLevel {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullAction {
+    Checks,
+    Reviews,
+}
+
+impl PullAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Checks => "Fix failing checks",
+            Self::Reviews => "Address review comments",
+        }
+    }
+}
+
 /// Backend -> UI.
 #[derive(Debug, Clone)]
 pub enum UiEvent {
@@ -726,6 +749,11 @@ pub enum UiEvent {
         error: Option<String>,
     },
     RepoOpened(Box<RepoSnapshot>),
+    PullChecked {
+        repo_id: String,
+        workflow_id: String,
+        result: Result<Arc<berth_gh::PullReport>, String>,
+    },
     /// The repository's slot types again: one was trusted (ADR 0028).
     SlotTypes {
         repo_id: String,

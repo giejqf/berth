@@ -36,6 +36,7 @@ pub struct FlowView {
     state: Entity<RepoState>,
     list: ListState,
     view: Option<Arc<WorkflowView>>,
+    pull: Option<Arc<super::pulls::Watch>>,
     rows: Rc<Vec<Row>>,
     /// Open subagent lanes (branch ids; `closed-<id>` hides a failed lane).
     expanded: HashSet<String>,
@@ -64,6 +65,7 @@ impl FlowView {
             state,
             list,
             view: None,
+            pull: None,
             rows: Rc::default(),
             expanded: HashSet::new(),
             more: HashSet::new(),
@@ -158,7 +160,12 @@ impl FlowView {
             self.more.clear();
             self.cursor = None;
         }
-        if !same || live_key != self.live_key {
+        let pull = next
+            .as_ref()
+            .and_then(|v| self.state.read(cx).pulls.get(&v.workflow.id))
+            .cloned();
+        if !same || live_key != self.live_key || self.pull != pull {
+            self.pull = pull;
             self.view = next;
             self.live_key = live_key;
             self.relayout(cx, !switched);
@@ -702,6 +709,7 @@ impl Render for FlowView {
         let width = state.flow_width - 40.;
         let ctx = Rc::new(RowCtx {
             view: view.clone(),
+            pull: self.pull.clone(),
             rows: self.rows.clone(),
             expanded: self.expanded.clone(),
             more: self.more.clone(),

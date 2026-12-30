@@ -81,6 +81,22 @@ More reference types (docker, Lima VM) live in [`slots/examples/`](slots/example
 | ⌘⇧A | Jump to the slot that needs you |
 | ⌘K | Command palette: every action and its keys |
 
+## Follow a pull request
+
+When an agent finishes a workflow with a PR, the slot rail shows its latest
+status. Open the outcome card to see CI failures, requested reviewers and
+merge conflicts. Berth checks GitHub while the repo window is open. Choose
+**Refresh** to check immediately.
+
+- **Fix failing checks** gives the agent the failed jobs and links to their logs.
+- **Address review comments** includes review feedback and current unresolved
+  threads, with file locations and replies.
+
+Each button starts a fresh workflow in the same slot after Berth checks that
+its branch and commit still match the open PR. The agent is asked to run tests
+and bring changes back for review. Monitoring stops when the PR merges or
+you reuse the slot. SSH workspaces use the host's signed-in GitHub CLI.
+
 ## Remote workspaces over SSH
 
 1. Choose a trusted Linux host (x86_64 or arm64 with glibc) with Git, Bash,

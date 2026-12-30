@@ -2,6 +2,7 @@
 //!
 //! Shells out to the user's `gh`, reusing its auth. No GitHub API client.
 
+mod pull;
 mod raw;
 mod types;
 
@@ -14,6 +15,7 @@ use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+pub use pull::{Failure, PullReport};
 pub use types::{
     AuthStatus, Branch, Comment, Commit, EntityKind, Issue, ListState, PullRequest, RepoInfo,
     ReviewCommentInput, ReviewSide, UnknownEntityKind,
@@ -32,6 +34,8 @@ const PR_VIEW_FIELDS: &str = "number,title,state,url,author,headRefName,baseRefN
 /// Errors from running `gh`.
 #[derive(Debug, thiserror::Error)]
 pub enum GhError {
+    #[error("The PR link does not match this GitHub repository.")]
+    WrongPull,
     /// The `gh` binary could not be found.
     #[error("gh is not installed")]
     NotInstalled,
