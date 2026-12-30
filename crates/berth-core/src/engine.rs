@@ -467,7 +467,9 @@ impl Engine {
         if let Some(last) = nodes.iter().rev().find(|n| n.branch_id.is_none())
             && let NodePayload::Handover(h) = &last.payload
             && (h.from == Agent::Codex) == (to == Agent::Codex)
-            && latest_round.is_none_or(|at| at < last.created_at)
+            // In the same millisecond, the round came first: one after the
+            // handover needs the other agent started.
+            && latest_round.is_none_or(|at| at <= last.created_at)
         {
             store.delete_node(&last.id)?;
             store.set_workflow_agent(workflow_id, h.from)?;
