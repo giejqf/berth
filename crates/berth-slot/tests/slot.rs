@@ -446,7 +446,9 @@ async fn lifecycle_timeout_kills_the_script_and_its_children() {
     );
     let env = slot_env(tmp.path(), tmp.path());
     let pid_file = env.state_dir.join("child.pid");
-    let script = SlotScript::new(ty, env).with_timeout(Duration::from_millis(500));
+    // Long enough for the script to start: macOS vets a new one on its first
+    // run, which alone can take half a second.
+    let script = SlotScript::new(ty, env).with_timeout(Duration::from_secs(3));
     let started = std::time::Instant::now();
     let err = script.create().await.unwrap_err();
     assert!(
